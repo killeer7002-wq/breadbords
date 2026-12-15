@@ -366,7 +366,7 @@ def draw_port(svg, tf, port, extra="", peers=None):
 # ------------------------------------------------------------------ макетка целиком
 
 def draw_board(svg, board, tf, layers=None, interactive=False, inst=None, hole_net=None, peers=None,
-               title=None):
+               title=None, labels=None):
     iid = inst or board.get("id", "B")
     w, h = board_size(board)
     x, y, gw, gh = tf.rect(0, 0, w, h)
@@ -435,61 +435,174 @@ def draw_board(svg, board, tf, layers=None, interactive=False, inst=None, hole_n
             if interactive:
                 net = (hole_net or {}).get(f"{iid}:{port.get('hole', '')}", "")
                 extra = f' data-port="{esc(ep)}" data-peers="{esc(" ".join(pe))}" data-net="{esc(net)}"'
-            draw_port(svg, tf, port, extra, pe if peers is not None else None)
+            draw_port(svg, tf, port, extra, (labels or {}).get(ep, pe) if peers is not None else None)
     svg.add("</g>")
 
 
 # ------------------------------------------------------------------ блок (свёрнутый экземпляр)
 
-def block_ports(board: dict, iid: str, peers: dict) -> list[dict]:
-    """Выходы свёрнутого экземпляра: управляющие + все подключённые (иначе — все)."""
+BLOCK_VIEWS = ("block", "simple")
+
+
+def block_ports(board: dict, iid: str, peers: dict, view: str = "block") -> list[dict]:
+    """Выходы экземпляра в виде блока.
+    block (свёрнутая) — управляющие + все подключённые (если таких нет — все);
+    simple (упрощённая) — только управляющие; all — все (превью в редакторе)."""
     ports = board.get("ports", [])
+    if view == "all":
+        return list(ports)
+    if view == "simple":
+        return [p for p in ports if p.get("control")]
     shown = [p for p in ports if p.get("control") or peers.get(f"{iid}.{p.get('name')}")]
     return shown or list(ports)
 
 
-def _block_sides(ports):
-    left = [p for p in ports if p.get("dir", "") in ("in", "power", "gnd")]
-    return left, [p for p in ports if p not in left]
+def block_cfg(board: dict) -> dict:
+    """Настройки блока из board["block"] с умолчаниями."""
+    b = board.get("block") if isinstance(board.get("block"), dict) else {}
+    try:
+        width = float(b.get("width") or 9)
+    except (TypeError, ValueError):
+        width = 9.0
+    return {"shape": b.get("shape") if b.get("shape") in M.BLOCK_SHAPES else "rect",
+            "width": max(4.0, min(60.0, width)), "fill": b.get("fill") or "#ffffff",
+            "label": b.get("label") or "", "sides": dict(b.get("sides") or {}),
+            "order": list(b.get("order") or [])}
 
 
-def block_size(board: dict, iid: str, peers: dict):
-    left, right = _block_sides(block_ports(board, iid, peers))
-    return 9 * P, (max(len(left), len(right), 1) + 2.2) * P
+def port_side(port: dict, cfg: dict) -> str:
+    side = cfg["sides"].get(port.get("name", ""), "auto")
+    if side in ("left", "right", "top", "bottom"):
+        return side
+    return "left" if port.get("dir", "") in ("in", "power", "gnd") else "right"
 
 
-def draw_block(svg, board, tf, inst, interactive=False, peers=None, hole_net=None):
+def _block_sides(ports, cfg=None):
+    """{сторона: [выходы]} с учётом order из настроек блока."""
+    cfg = cfg or block_cfg({})
+    rank = {n: k for k, n in enumerate(cfg["order"])}
+    ports = sorted(ports, key=lambda p: rank.get(p.get("name", ""), len(rank)))  # sorted устойчив
+    out = {"left": [], "right": [], "top": [], "bottom": []}
+    for p in ports:
+        out[port_side(p, cfg)].append(p)
+    return out
+
+
+SLOT = 3.4 * P  # шаг выходов сверху/снизу
+
+
+def block_layout(board: dict, iid: str, peers: dict, view: str = "block") -> dict:
+    """Геометрия блока в локальных координатах: размер, места выходов, строки заголовка."""
+    cfg = block_cfg(board)
+    shown = block_ports(board, iid, peers, view)
+    sides = _block_sides(shown, cfg)
+    nt, nb = len(sides["top"]), len(sides["bottom"])
+    rows = max(len(sides["left"]), len(sides["right"]), 0 if view == "simple" else 1)
+    hidden = [p for p in board.get("ports", []) if p not in shown]
+    note = view == "simple" and bool(hidden)
+    top_pad = 1.15 * P if nt else 0.0
+    head = top_pad + (0.35 * P if cfg["shape"] == "chip" else 0)
+    h = head + (2.2 + rows) * P + (0.8 * P if note else 0) + (1.15 * P if nb else 0)
+    lw = max([text_w(p.get("name", ""), 9.5) for p in sides["left"]] + [0])
+    rw = max([text_w(p.get("name", ""), 9.5) for p in sides["right"]] + [0])
+    w = max(cfg["width"] * P, lw + rw + 1.6 * P, (max(nt, nb) + 0.4) * SLOT)
+    pos = []
+    for k, p in enumerate(sides["left"]):
+        pos.append((p, "left", (0.0, head + 2.3 * P + k * P)))
+    for k, p in enumerate(sides["right"]):
+        pos.append((p, "right", (w, head + 2.3 * P + k * P)))
+    for side, y, lst in (("top", 0.0, sides["top"]), ("bottom", h, sides["bottom"])):
+        for k, p in enumerate(lst):
+            pos.append((p, side, (w * (k + 1) / (len(lst) + 1), y)))
+    return {"w": w, "h": h, "cfg": cfg, "pos": pos, "head": head, "hidden": hidden, "note": note,
+            "shown": shown, "nb": nb}
+
+
+def block_size(board: dict, iid: str, peers: dict, view: str = "block"):
+    L = block_layout(board, iid, peers, view)
+    return L["w"], L["h"]
+
+
+_SIDE_VEC = {"left": (-1, 0), "right": (1, 0), "top": (0, -1), "bottom": (0, 1)}
+
+
+def draw_block(svg, board, tf, inst, interactive=False, peers=None, hole_net=None, labels=None, view="block"):
     peers = peers or {}
-    w, h = block_size(board, inst, peers)
+    labels = labels if labels is not None else peers
+    L = block_layout(board, inst, peers, view)
+    cfg, w, h, head = L["cfg"], L["w"], L["h"], L["head"]
     x, y, gw, gh = tf.rect(0, 0, w, h)
     da = f' data-i="{esc(inst)}"' if interactive else ""
-    svg.add(f'<g class="inst block"{da}>')
-    svg.rect(x, y, gw, gh, "#ffffff", rx=8, extra=f' stroke="#56627a" stroke-width="1.5" class="inst-bg"{da}')
-    rot_text(svg, tf, (w / 2, 0.75 * P), 0, inst, 12.5, "#1f2430", "bold")
-    sub = board.get("title") or board.get("id", "")
-    if len(sub) > 30:
-        sub = sub[:29] + "…"
-    rot_text(svg, tf, (w / 2, 1.45 * P), 0, sub, 8.5, "#6b7385")
-    left, right = _block_sides(block_ports(board, inst, peers))
-    for side, lst in ((-1, left), (1, right)):
-        for k, port in enumerate(lst):
-            lp = ((0 if side < 0 else w), 2.3 * P + k * P)
-            c = tf.pt(*lp)
-            color = M.port_color(port)
-            ep = f"{inst}.{port.get('name', '')}"
-            pe = peers.get(ep, [])
-            extra = ""
-            if interactive:
-                net = (hole_net or {}).get(f"{inst}:{port.get('hole', '')}", "")
-                extra = f' data-port="{esc(ep)}" data-peers="{esc(" ".join(pe))}" data-net="{esc(net)}"'
-            svg.add(f'<g class="port"{extra}><title>{esc(_port_title(port))}</title>')
-            svg.circle(c, 5, color, f' stroke="{"#111" if port.get("control") else "#fff"}" stroke-width="1.4"')
-            rot_text(svg, tf, lp, -side * 0.5 * P, port.get("name", ""), 9.5, color, "bold")
-            if pe:
-                gx, gy = tf.vec(side * 0.5 * P, 0)
-                svg.badge((c[0] + gx, c[1] + gy), _peer_text(pe), color, anchor=_anchor_for(gx, gy), fs=8, outline=True)
-            svg.add("</g>")
+    svg.add(f'<g class="inst block {"simple" if view == "simple" else ""} shape-{cfg["shape"]}"{da}>')
+    dash = ' stroke-dasharray="5 3"' if view == "simple" else ""
+    rx = {"rect": 8, "round": min(gw, gh) / 4, "chip": 3, "module": 6}[cfg["shape"]]
+    svg.rect(x, y, gw, gh, cfg["fill"], rx=round(rx, 1),
+             extra=f' stroke="#56627a" stroke-width="1.5"{dash} class="inst-bg"{da}')
+    title_col, sub_col = "#1f2430", "#6b7385"
+    if cfg["shape"] == "module":
+        # тёмная полоса-«шапка», как у готовых модулей
+        bx, by, bw, bh = tf.rect(0, 0, w, head + 1.85 * P)
+        svg.rect(bx, by, bw, bh, "#2b3a55", rx=6, extra=f' class="inst-bg"{da}')
+        title_col, sub_col = "#ffffff", "#c9d3e6"
+    if cfg["shape"] == "chip" and any(sd == "top" for _, sd, _ in L["pos"]):
+        svg.circle(tf.pt(0.55 * P, 0.55 * P), 3, "#56627a")  # сверху выходы — вместо выемки метка «ножка 1»
+    elif cfg["shape"] == "chip":
+        r = 0.42 * P
+        a, b = tf.pt(w / 2 - r, 0), tf.pt(w / 2 + r, 0)
+        svg.add(f'<path d="M{a[0]:.1f},{a[1]:.1f} A{r:.1f},{r:.1f} 0 0 0 {b[0]:.1f},{b[1]:.1f}" '
+                f'fill="none" stroke="#56627a" stroke-width="1.5"/>')
+    rot_text(svg, tf, (w / 2, head + 0.75 * P), 0, inst, 12.5, title_col, "bold")
+    if board.get("variant"):
+        # у варианта важнее его имя, чем длинное название базовой макетки
+        sub = "▸ " + str(board.get("variant_title") or board["variant"])
+    else:
+        sub = cfg["label"] or board.get("title") or board.get("id", "")
+    lim = max(12, int(w / (8.5 * 0.6)) - 2)
+    if len(sub) > lim:
+        sub = sub[:lim - 1] + "…"
+    rot_text(svg, tf, (w / 2, head + 1.45 * P), 0, sub, 8.5,
+             "#8fb6ff" if board.get("variant") and cfg["shape"] == "module" else ("#2f6fd1" if board.get("variant") else sub_col))
+    if L["note"]:
+        # упрощённый вид: остальные выходы скрыты, но их связи никуда не делись
+        hidden = L["hidden"]
+        nl = sum(1 for p in hidden if peers.get(f"{inst}.{p.get('name')}"))
+        note = f"+{len(hidden)} вых. скрыто" + (f", {nl} подключ." if nl else "")
+        if not L["shown"]:
+            note = "нет управляющих · " + note
+        rot_text(svg, tf, (w / 2, h - (1.15 * P if L["nb"] else 0) - 0.45 * P), 0, note, 8, "#8a93a6")
+    for port, side, lp in L["pos"]:
+        sx, sy = _SIDE_VEC[side]
+        c = tf.pt(*lp)
+        color = M.port_color(port)
+        ep = f"{inst}.{port.get('name', '')}"
+        pe = peers.get(ep, [])
+        extra = ""
+        if interactive:
+            net = (hole_net or {}).get(f"{inst}:{port.get('hole', '')}", "")
+            extra = f' data-port="{esc(ep)}" data-peers="{esc(" ".join(pe))}" data-net="{esc(net)}"'
+        svg.add(f'<g class="port"{extra}><title>{esc(_port_title(port))}</title>')
+        svg.circle(c, 5, color, f' stroke="{"#111" if port.get("control") else "#fff"}" stroke-width="1.4"')
+        if sy == 0:
+            rot_text(svg, tf, lp, -sx * 0.5 * P, port.get("name", ""), 9.5, color, "bold")
+        else:
+            rot_text(svg, tf, (lp[0], lp[1] - sy * 0.6 * P), 0, port.get("name", ""), 9.5, color, "bold")
+        if pe:
+            off = 0.5 * P if sy == 0 else 0.8 * P
+            gx, gy = tf.vec(sx * off, sy * off)
+            svg.badge((c[0] + gx, c[1] + gy), _peer_text(labels.get(ep, pe)), color, anchor=_anchor_for(gx, gy), fs=8, outline=True)
+        svg.add("</g>")
     svg.add("</g>")
+
+
+def render_block_preview(board: dict, view: str = "all", rotation: int = 0) -> str:
+    """Превью блока для редактора макетки: все выходы, без связей."""
+    iid = board.get("id", "B")
+    w, h = block_size(board, iid, {}, view)
+    tf = Tf(w, h, rotation, 0, 0)
+    svg = Svg()
+    draw_block(svg, board, tf, iid, view=view)
+    gw, gh = tf.size
+    return _wrap(gw + 24, gh + 24, "\n".join(svg.out), -12, -12, bg="#f6f7f9")
 
 
 # ------------------------------------------------------------------ спецификация и листы
@@ -593,8 +706,8 @@ def render_board_interactive(board: dict, hole_net=None) -> str:
 
 
 def instance_tf(inst: dict, board: dict, peers: dict) -> Tf:
-    if inst.get("view") == "block":
-        w, h = block_size(board, inst["id"], peers)
+    if inst.get("view") in BLOCK_VIEWS:
+        w, h = block_size(board, inst["id"], peers, inst["view"])
     else:
         w, h = board_size(board)
     pos = inst.get("position") or [0, 0]
@@ -606,6 +719,7 @@ def render_schematic(s: dict, boards: dict, interactive=False, hole_net=None, on
     """Схема: экземпляры на своих местах, без проводов между ними. Каждый связанный выход
     подписан «⇄ Экземпляр.Выход»; в редакторе наведение подсвечивает пару."""
     peers = M.links_of(s)
+    labels = M.peer_labels(s)
     items = []
     for inst in s.get("instances", []):
         if only and inst["id"] not in only:
@@ -624,12 +738,13 @@ def render_schematic(s: dict, boards: dict, interactive=False, hole_net=None, on
         y0s.append(tf.oy - 26)
         x1s.append(tf.ox + gw)
         y1s.append(tf.oy + gh)
-        if inst.get("view") == "block":
-            draw_block(svg, b, tf, inst["id"], interactive, peers if show_peers else {}, hole_net)
+        if inst.get("view") in BLOCK_VIEWS:
+            draw_block(svg, b, tf, inst["id"], interactive, peers if show_peers else {}, hole_net, labels,
+                       view=inst["view"])
         else:
             t = f"{inst['id']} · {b.get('title') or b.get('id', '')}"
             draw_board(svg, b, tf, interactive=interactive, inst=inst["id"], hole_net=hole_net,
-                       peers=peers if show_peers else None, title=t)
+                       peers=peers if show_peers else None, title=t, labels=labels)
     minx, miny = min(x0s) - margin - 120, min(y0s) - margin
     maxx, maxy = max(x1s) + margin + 120, max(y1s) + margin
     return _wrap(maxx - minx, maxy - miny, "\n".join(svg.out), minx, miny, bg="#f6f7f9")

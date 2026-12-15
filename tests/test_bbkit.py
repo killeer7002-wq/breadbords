@@ -132,6 +132,8 @@ class TestRender(unittest.TestCase):
 
     def test_examples(self):
         for f in sorted((ROOT / "projects").rglob("*.json")):
+            if M.file_kind(M.load_json(f)) == "unknown":
+                continue  # старые файлы формата 1 и прочий JSON пропускаем
             s, b, _ = M.load_any(f)
             rep = M.validate_schematic(s, b)
             self.assertTrue(rep.ok, f"{f.name}: {rep.errors}")
@@ -140,6 +142,115 @@ class TestRender(unittest.TestCase):
             for board in b.values():
                 R.render_board_sheet(board)
             M.to_spice(s, b)
+
+
+class TestVariantsAndMulti(unittest.TestCase):
+    def board(self):
+        b = json.loads(json.dumps(PBIT))
+        b["variants"] = [{"id": "v47", "title": "R1 = 47к",
+                          "parts": {"R1": {"id": "R1", "kind": "resistor", "pins": ["a1", "a5"], "value": "47к"},
+                                    "C1": None}}]
+        return M.normalize_board(b)
+
+    def test_apply_and_diff(self):
+        b = self.board()
+        e = M.apply_variant(b, "v47")
+        self.assertEqual(e["variant"], "v47")
+        self.assertEqual({p["id"]: p.get("value") for p in e["parts"]}["R1"], "47к")
+        self.assertNotIn("C1", {p["id"] for p in e["parts"]})
+        d = M.variant_diff(b, e)
+        self.assertEqual(set(d["parts"]), {"R1", "C1"})
+        self.assertIsNone(d["parts"]["C1"])
+
+    def test_detach(self):
+        nb = M.detach_variant(self.board(), "v47", "pb47")
+        self.assertEqual(nb["id"], "pb47")
+        self.assertNotIn("variant", nb)
+        self.assertNotIn("variant_title", nb)
+        self.assertTrue(M.validate_board(nb).ok, M.validate_board(nb).errors)
+        self.assertNotIn("C1", {p["id"] for p in nb["parts"]})
+
+    def multi(self):
+        s, bs = sch()
+        bs["pb.board.json"] = self.board()
+        s["instances"][1]["variant"] = "v47"
+        s["links"] = [{"from": "P1.OUT", "to": "E.IO34"},
+                      {"name": "GND", "ends": ["E.GND", "P1.GND", "P2.GND"]}]
+        return M.normalize_schematic(s), bs
+
+    def test_instance_variant_in_netlist(self):
+        s, bs = self.multi()
+        nl = M.netlist(s, bs)
+        vals = {(p["inst"], p["id"]): p.get("value") for p in nl["parts"]}
+        self.assertEqual(vals[("P1", "R1")], "10к")
+        self.assertEqual(vals[("P2", "R1")], "47к")
+        self.assertIn(("P1", "C1"), vals)
+        self.assertNotIn(("P2", "C1"), vals)
+
+    def test_multi_link_netlist(self):
+        s, bs = self.multi()
+        nl = M.netlist(s, bs)
+        hn = nl["hole_net"]
+        self.assertEqual(hn["P1:L-1"], hn["P2:L-1"])
+        self.assertEqual(hn["P1:L-1"], hn["E:L-2"])
+        self.assertEqual(M.peer_labels(s)["P1.GND"], ["GND (3)"])
+
+    def test_copy_instance(self):
+        s, bs = self.multi()
+        nid = M.copy_instance(s, "P2")
+        cp = M.find_instance(s, nid)
+        self.assertEqual(cp["variant"], "v47")
+        multi = [l for l in s["links"] if M.is_multi(l)][0]
+        self.assertIn(f"{nid}.GND", multi["ends"])
+        self.assertEqual(len(s["links"]), 2)  # одиночная связь не скопировалась
+        nid2 = M.copy_instance(s, "P1")
+        self.assertFalse(any(f"{nid2}.OUT" in M.link_ends(l) for l in s["links"]))
+
+    def test_unknown_variant(self):
+        s, bs = self.multi()
+        s["instances"][1]["variant"] = "nope"
+        rep = M.validate_schematic(s, bs)
+        self.assertTrue(any("nope" in e for e in rep.errors), rep.errors)
+
+
+class TestViews(unittest.TestCase):
+    def test_three_views(self):
+        s, b = sch()
+        pb = b["pb.board.json"]
+        peers = M.links_of(s)
+        names = lambda v: [p["name"] for p in R.block_ports(pb, "P1", peers, v)]
+        self.assertEqual(names("simple"), ["OUT"])              # только управляющие
+        self.assertEqual(set(names("block")), {"OUT", "GND"})   # + подключённые
+        s["instances"][0]["view"] = "simple"
+        self.assertTrue(M.validate_schematic(s, b).ok)
+        svg = R.render_schematic(s, b, interactive=True)
+        self.assertIn('data-port="P1.OUT"', svg)
+        self.assertNotIn('data-port="P1.GND"', svg)
+        self.assertIn("скрыто", svg)
+        s["instances"][0]["view"] = "tiny"
+        self.assertFalse(M.validate_schematic(s, b).ok)
+
+
+class TestBlockShape(unittest.TestCase):
+    def test_block_config(self):
+        s, b = sch()
+        pb = b["pb.board.json"]
+        pb["block"] = {"shape": "chip", "width": 12, "label": "мой блок",
+                       "sides": {"GND": "bottom", "OUT": "top", "AUX": "left"}, "order": ["AUX"]}
+        self.assertTrue(M.validate_board(pb).ok)
+        L = R.block_layout(pb, "P1", {}, "all")
+        sides = {p["name"]: sd for p, sd, _ in L["pos"]}
+        self.assertEqual(sides, {"GND": "bottom", "OUT": "top", "AUX": "left"})
+        self.assertGreaterEqual(L["w"], 12 * R.P)
+        s["instances"][0]["view"] = "block"
+        svg = R.render_schematic(s, b, interactive=True)
+        self.assertIn("мой блок", svg)
+        self.assertIn("shape-chip", svg)
+        self.assertIn("<svg", R.render_block_preview(pb))
+        pb["block"] = {"shape": "star", "sides": {"OUT": "middle", "NOPE": "left"}}
+        rep = M.validate_board(pb)
+        self.assertEqual(len(rep.errors), 2, rep.errors)
+        self.assertTrue(any("NOPE" in w for w in rep.warnings))
 
 
 if __name__ == "__main__":

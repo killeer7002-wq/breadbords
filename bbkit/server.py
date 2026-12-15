@@ -105,6 +105,7 @@ def make_handler(state: State):
                 if u.path == "/api/library":
                     return self._json({"kinds": M.PART_KINDS, "presets": M.MODULE_PRESETS,
                                        "pin_names": M.DEFAULT_PIN_NAMES, "port_dirs": M.PORT_DIRS,
+                                       "block_shapes": M.BLOCK_SHAPES,
                                        "board_format": M.BOARD_FORMAT, "schematic_format": M.SCHEMATIC_FORMAT,
                                        "dir": str(state.dir)})
                 if u.path == "/api/files":
@@ -210,6 +211,9 @@ def make_handler(state: State):
 
         def _render(self, body):
             mode = body.get("mode", "schematic")
+            if mode == "block":  # превью блока из настроек макетки
+                b = M.normalize_board(body["board"])
+                return self._json({"svg": R.render_block_preview(b, view=body.get("view", "all"))})
             if mode in ("sheet", "board"):
                 b = M.normalize_board(body["board"])
                 s, boards = M.single_board_schematic(b)
@@ -238,6 +242,8 @@ def rel_join(base_file: str, ref: str) -> str:
 def serve(projects_dir: Path, port: int = 8765, open_browser: bool = False, host: str = "127.0.0.1"):
     projects_dir.mkdir(parents=True, exist_ok=True)
     state = State(projects_dir)
+    from .sim import api as sim_api  # адреса /api/sim/* (физическая симуляция)
+    sim_api.register()
     httpd = ThreadingHTTPServer((host, port), make_handler(state))
     url = f"http://{host}:{port}/"
     print(f"Редактор макеток: {url}   (папка проектов: {state.dir})")

@@ -28,6 +28,9 @@ const st = {
   dirty: new Set(),      // изменённые макетки (ссылки) и "#schematic"
   mode: "schematic",     // schematic | board
   ref: null,             // какая макетка открыта в режиме board
+  variant: null,         // какой вариант этой макетки правится (null — базовая)
+  eff: null,             // макетка с применённым вариантом (её и правим в режиме варианта)
+  fromInst: null,        // из какого экземпляра открыта макетка
   files: [],
 };
 let sel = {};            // {inst} | {port} | {link} | {part} | {bport}
@@ -35,7 +38,19 @@ let tool = { type: "select" };  // select | place | port | connect
 let undoStack = [], redoStack = [];
 let view = { s: 1, tx: 20, ty: 20 };
 let lastViewBox = null;
-let pv = { value: "", model: "", text: "", portName: "", dipSize: 8, preset: "esp32_devkit_30" };
+let pv = { value: "", model: "", text: "", portName: "", dipSize: 8, preset: "esp32_devkit_30", byKind: {} };
+// что задаётся у новой детали до установки: поле, подпись, подсказка, быстрые значения
+const NEW_PART_FIELDS = {
+  resistor: ["value", "сопротивление", "10к", ["100", "1к", "4,7к", "10к", "47к", "100к", "1М"]],
+  pot: ["value", "сопротивление", "10к", ["1к", "10к", "100к"]],
+  capacitor: ["value", "ёмкость", "100н", ["10н", "100н", "1мк", "10мк", "100мк"]],
+  source: ["value", "напряжение", "9,3 В", ["3,3 В", "5 В", "9 В"]],
+  diode: ["model", "модель", "1N4148", ["1N4148", "1N4007"]],
+  led: ["model", "цвет / модель", "красный", ["красный", "зелёный"]],
+  transistor: ["model", "модель", "2N3904", ["2N3904", "2N3906", "BC547"]],
+  dip: ["model", "модель", "LM358", ["LM358", "TL072", "LM393"]],
+};
+const newPartVal = (kind) => (pv.byKind[kind] = pv.byKind[kind] || {});
 window.bb = { st, get sel() { return sel; }, refresh: () => refresh() };
 
 // ------------------------------------------------------------------ утилиты
@@ -71,9 +86,72 @@ function normHole(s) {
 }
 function nextId(prefix, used) { const s = new Set(used); let n = 1; while (s.has(prefix + n)) n++; return prefix + n; }
 const badId = (v) => !v || /[.\s:/]/.test(v);
-const curBoard = () => (st.mode === "board" ? st.boards[st.ref] : null);
+const curBoard = () => (st.mode === "board" ? (st.variant ? st.eff : st.boards[st.ref]) : null);
+const baseBoard = () => (st.mode === "board" ? st.boards[st.ref] : null);
 const inst = (id) => st.schematic?.instances.find((i) => i.id === id);
-const boardOf = (i) => (i ? st.boards[i.board] : null);
+const boardOf = (i) => {
+  const b = i ? st.boards[i.board] : null;
+  if (!b || !i.variant || !findVariant(b, i.variant)) return b;
+  return applyVariant(b, i.variant);
+};
+
+// ---- варианты макетки: хранят только отличия от базовой (см. FORMAT.md)
+const findVariant = (b, vid) => (b?.variants || []).find((v) => v.id === vid) || null;
+const clone = (o) => JSON.parse(JSON.stringify(o));
+function applyVariant(b, vid) {
+  const v = findVariant(b, vid);
+  const out = clone(b); delete out.variants;
+  if (!v) return out;
+  for (const [key, idk] of [["parts", "id"], ["ports", "name"]]) {
+    const patch = v[key] || {}, seen = new Set(), items = [];
+    for (const it of out[key] || []) {
+      const k = it[idk];
+      if (k in patch) { seen.add(k); if (patch[k]) items.push(clone(patch[k])); } else items.push(it);
+    }
+    for (const [k, it] of Object.entries(patch)) if (!seen.has(k) && it) items.push(clone(it));
+    out[key] = items;
+  }
+  out.variant = vid;
+  out.title = `${b.title || b.id} · ${v.title || vid}`;
+  return out;
+}
+function variantDiff(base, eff) {
+  const out = {};
+  for (const [key, idk] of [["parts", "id"], ["ports", "name"]]) {
+    const b = Object.fromEntries((base[key] || []).map((x) => [x[idk], x]));
+    const e = Object.fromEntries((eff[key] || []).map((x) => [x[idk], x]));
+    const d = {};
+    for (const [k, v] of Object.entries(e)) if (JSON.stringify(b[k]) !== JSON.stringify(v)) d[k] = clone(v);
+    for (const k of Object.keys(b)) if (!(k in e)) d[k] = null;
+    out[key] = d;
+  }
+  return out;
+}
+function syncVariant() {  // правки в st.eff -> отличия в варианте базовой макетки
+  const base = st.boards[st.ref], v = findVariant(base, st.variant);
+  if (!v) return;
+  const d = variantDiff(base, st.eff);
+  v.parts = d.parts; v.ports = d.ports;
+}
+function setVariant(vid) {
+  st.variant = vid || null;
+  st.eff = st.variant ? applyVariant(st.boards[st.ref], st.variant) : null;
+  sel = {}; persist(); refresh();
+}
+
+// ---- связи: одиночная {from, to} или множественная {name, ends: [...]}
+const isMulti = (l) => Array.isArray(l.ends);
+const linkEnds = (l) => (isMulti(l) ? l.ends.filter(Boolean) : [l.from, l.to].filter(Boolean));
+const linkTitle = (l) => (isMulti(l) ? `${l.name || "связь"} (${l.ends.length}): ${l.ends.join(", ")}` : `${l.from} ⇄ ${l.to}`);
+function mapEnds(fn) {  // переименовать/убрать концы во всех связях; fn(ep) -> ep | null
+  const out = [];
+  for (const l of st.schematic.links) {
+    if (isMulti(l)) { l.ends = l.ends.map(fn).filter(Boolean); if (l.ends.length) out.push(l); }
+    else { const a = fn(l.from), z = fn(l.to); if (a && z) { l.from = a; l.to = z; out.push(l); } }
+  }
+  st.schematic.links = out;
+  st.schematic.ground = (st.schematic.ground || []).map(fn).filter(Boolean);
+}
 function endpoints() {
   if (!st.schematic) return [];
   return st.schematic.instances.flatMap((i) => (boardOf(i)?.ports || []).map((p) => `${i.id}.${p.name}`));
@@ -90,14 +168,19 @@ function change(fn, { ref = undefined, sch = false } = {}) {
   if (sch) st.dirty.add("#schematic");
   persist(); refresh();
 }
-const changeBoard = (fn) => change(fn, { ref: st.ref });
+const changeBoard = (fn) => change(() => { fn(); if (st.variant) syncVariant(); }, { ref: st.ref });
 const changeSch = (fn) => change(fn, { sch: true });
-function restore(s) { const o = JSON.parse(s); st.schematic = o.schematic; st.boards = o.boards; fixSel(); persist(); refresh(); }
+function restore(s) {
+  const o = JSON.parse(s); st.schematic = o.schematic; st.boards = o.boards;
+  if (st.variant && st.boards[st.ref] && findVariant(st.boards[st.ref], st.variant)) st.eff = applyVariant(st.boards[st.ref], st.variant);
+  else { st.variant = null; st.eff = null; }
+  fixSel(); persist(); refresh();
+}
 function undo() { if (undoStack.length) { redoStack.push(snap()); restore(undoStack.pop()); } }
 function redo() { if (redoStack.length) { undoStack.push(snap()); restore(redoStack.pop()); } }
 function persist() {
   localStorage.setItem("bb2.state", JSON.stringify({ schematic: st.schematic, schPath: st.schPath, boards: st.boards,
-    dirty: [...st.dirty], mode: st.mode, ref: st.ref }));
+    dirty: [...st.dirty], mode: st.mode, ref: st.ref, variant: st.variant, fromInst: st.fromInst }));
 }
 function fixSel() {
   if (st.mode === "board" && !st.boards[st.ref]) st.mode = "schematic";
@@ -161,30 +244,37 @@ function setReport(rep) {
   rep.warnings.forEach((w) => box.append(el("div", { class: "warn" }, "⚠ " + w)));
 }
 function setTool(t) {
+  const was = tool ? `${tool.type}:${tool.kind || ""}:${tool.id || ""}:${(tool.picked || []).length}` : "";
   tool = t;
   document.body.dataset.tool = t.type;
   let text = "";
   if (t.type === "place") {
     const i = t.picked.length;
-    text = `${LIB.kinds[t.kind]?.title || t.kind} ${t.id}: кликните отверстие для ножки ${t.pinNames[i] || i + 1} (${i + 1} из ${t.need}). Esc — закончить.`;
+    const f = NEW_PART_FIELDS[t.kind], nv = pv.byKind[t.kind] || {};
+    const val = t.existing ? "" : f && nv[f[0]] ? ` (${nv[f[0]]})` : t.kind === "tag" && pv.text ? ` (${pv.text})` : "";
+    text = `${LIB.kinds[t.kind]?.title || t.kind} ${t.id}${val}: кликните отверстие для ножки ${t.pinNames[i] || i + 1} (${i + 1} из ${t.need}). Esc — закончить.`;
   } else if (t.type === "port") text = `Выход «${t.name}»: кликните отверстие. Esc — отмена.`;
   else if (t.type === "connect") text = t.first ? `От ${t.first}: кликните второй выход. Esc — отмена.` : "Кликните первый выход, затем второй. Esc — выйти из режима.";
   $("#hint").textContent = text; $("#hint").style.display = text ? "block" : "none";
   $("#btnConnect")?.classList.toggle("on", t.type === "connect");
   decorate();
+  // карточка новой детали в правой панели следует за режимом установки
+  const now = `${t.type}:${t.kind || ""}:${t.id || ""}:${(t.picked || []).length}`;
+  if (st.mode === "board" && was !== now && (was.startsWith("place") || t.type === "place") && typeof LIB !== "undefined" && LIB.kinds) renderInspector();
 }
 
 // ------------------------------------------------------------------ верхняя панель
 function renderTop() {
   const d = st.dirty.size;
+  const vt = st.variant ? findVariant(baseBoard(), st.variant)?.title || st.variant : "";
   $("#docTitle").textContent = st.mode === "board"
-    ? `Макетка: ${curBoard()?.title || st.ref}  ·  ${boardFilePath(st.ref)}`
+    ? `Макетка: ${baseBoard()?.title || st.ref}${vt ? " [вариант: " + vt + "]" : ""}  ·  ${boardFilePath(st.ref)}`
     : st.schematic ? `Схема: ${st.schematic.name || "без имени"}  ·  ${st.schPath || "не сохранена"}` : "";
   $("#btnSave").textContent = d ? `Сохранить (${d})` : "Сохранить";
   $("#btnBack").hidden = !(st.mode === "board" && st.schematic);
   $("#btnSheet").hidden = st.mode !== "board";
+  const sa = $("#btnSaveAs"); if (sa) sa.hidden = st.mode !== "board";
 }
-
 // ------------------------------------------------------------------ левая панель
 async function loadFiles() {
   try {
@@ -210,14 +300,14 @@ function renderLeft() {
   const il = $("#instList"); il.innerHTML = "";
   for (const i of st.schematic.instances) {
     const b = boardOf(i);
-    il.append(el("li", { class: sel.inst === i.id ? "sel" : "", onclick: () => select({ inst: i.id }), ondblclick: () => openBoard(i.board) },
-      el("b", {}, i.id), el("span", { class: "muted" }, `${b?.title || "⚠ нет файла " + i.board}${i.view === "block" ? " · блок" : ""}`)));
+    il.append(el("li", { class: sel.inst === i.id ? "sel" : "", onclick: () => select({ inst: i.id }), ondblclick: () => openBoard(i.board, i.variant, i.id) },
+      el("b", {}, i.id), el("span", { class: "muted" }, `${b?.title || "⚠ нет файла " + i.board}${i.view && i.view !== "full" ? " · " + viewName(i.view) : ""}`)));
   }
   const ll = $("#linkList"); ll.innerHTML = "";
   st.schematic.links.forEach((l, n) => {
-    ll.append(el("li", { class: sel.link === n ? "sel" : "", onclick: () => select({ link: n }),
-      onmouseenter: () => highlight({ ports: [l.from, l.to] }), onmouseleave: () => highlight() },
-      `${l.from} ⇄ ${l.to}`, el("span", { class: "x", title: "удалить", onclick: (e) => { e.stopPropagation(); changeSch(() => st.schematic.links.splice(n, 1)); sel = {}; } }, "✕")));
+    ll.append(el("li", { class: (sel.link === n ? "sel" : "") + (isMulti(l) ? " multi" : ""), title: linkTitle(l), onclick: () => select({ link: n }),
+      onmouseenter: () => highlight({ ports: linkEnds(l) }), onmouseleave: () => highlight() },
+      isMulti(l) ? el("span", {}, el("b", {}, "⇶ " + (l.name || "связь")), ` ×${l.ends.length}`) : `${l.from} ⇄ ${l.to}`, el("span", { class: "x", title: "удалить", onclick: (e) => { e.stopPropagation(); changeSch(() => st.schematic.links.splice(n, 1)); sel = {}; } }, "✕")));
   });
   const eps = endpoints();
   for (const id of ["#linkFrom", "#linkTo"]) {
@@ -264,11 +354,14 @@ function freeSpot() {
   for (const s of $("#canvas").querySelectorAll(".inst-bg")) { const b = s.getBBox(); x = Math.max(x, b.x + b.width + 160); }
   return [Math.round(x / 9) * 9, 0];
 }
-function openBoard(ref) {
+function openBoard(ref, variant = null, fromInst = null) {
   if (!st.boards[ref]) return alert("Нет файла макетки " + ref);
-  st.mode = "board"; st.ref = ref; persist(); resetView(); refresh();
+  st.mode = "board"; st.ref = ref; st.fromInst = fromInst;
+  st.variant = variant && findVariant(st.boards[ref], variant) ? variant : null;
+  st.eff = st.variant ? applyVariant(st.boards[ref], st.variant) : null;
+  persist(); resetView(); refresh();
 }
-function backToSchematic() { st.mode = "schematic"; st.ref = null; persist(); resetView(); refresh(); }
+function backToSchematic() { st.mode = "schematic"; st.ref = null; st.variant = null; st.eff = null; persist(); resetView(); refresh(); }
 async function saveAll() {
   try {
     if (st.schematic && (!st.schPath || st.dirty.has("#schematic"))) {
@@ -287,6 +380,110 @@ async function saveAll() {
     $("#savedAs").textContent = "сохранено " + new Date().toLocaleTimeString();
     persist(); loadFiles(); refresh();
   } catch (e) { alert("Не сохранилось: " + e.message); }
+}
+// «Сохранить как»: то, что сейчас на экране (базовая или вариант), уходит в новый файл;
+// исходная макетка возвращается к сохранённому виду, экземпляр можно переключить на новую.
+async function saveBoardAs({ detach = false } = {}) {
+  const base = baseBoard(); if (!base) return;
+  const cur = clone(curBoard()); delete cur.variant;
+  const stem = slug((st.variant ? `${base.id}_${st.variant}` : `${base.id}_2`));
+  const dir = dirname(boardFilePath(st.ref));
+  let path = prompt(detach ? "Выделить вариант в отдельную макетку. Файл:" : "Сохранить макетку как (новый файл):", joinPath(dir, stem + ".board.json"));
+  if (!path) return;
+  if (!path.endsWith(".json")) path += ".board.json";
+  const id = slug(path.split("/").pop().replace(/\.board\.json$|\.json$/, ""));
+  if (st.files.some((f) => f.path === path) && !confirm(`Файл ${path} уже есть. Перезаписать?`)) return;
+  const nb = { ...cur, id, format: LIB.board_format };
+  if (!st.variant) { delete nb.variants; nb.title = (base.title || base.id) + " (копия)"; }
+  try { await api("/api/file", { path, data: nb }); } catch (e) { return alert("Не сохранилось: " + e.message); }
+  const newRef = st.schematic ? relPath(dirname(st.schPath), path) : path;
+  const oldRef = st.ref, vid = st.variant;
+  undoStack.push(snap()); redoStack = [];
+  st.boards[newRef] = nb;
+  if (detach && vid) {
+    // вариант исчезает из базовой, все его экземпляры переходят на новую макетку
+    const b = st.boards[oldRef]; b.variants = (b.variants || []).filter((v) => v.id !== vid); st.dirty.add(oldRef);
+    for (const i of st.schematic?.instances || []) if (i.board === oldRef && i.variant === vid) { i.board = newRef; delete i.variant; st.dirty.add("#schematic"); }
+  } else {
+    // несохранённые правки исходной макетки отменяются: они теперь в новом файле
+    if (st.dirty.has(oldRef)) {
+      try { st.boards[oldRef] = (await api("/api/file?path=" + encodeURIComponent(boardFilePath(oldRef)))).data; st.dirty.delete(oldRef); }
+      catch (e) { /* файла ещё нет на диске — оставляем как есть */ }
+    }
+    const i = st.fromInst && inst(st.fromInst);
+    if (i && i.board === oldRef && confirm(`Переключить экземпляр ${i.id} на новую макетку ${path}?`)) { i.board = newRef; delete i.variant; st.dirty.add("#schematic"); }
+  }
+  persist(); loadFiles();
+  openBoard(newRef, null, st.fromInst);
+  $("#savedAs").textContent = "сохранено как " + path;
+}
+function addVariant() {
+  const base = baseBoard();
+  const title = prompt("Название варианта (например: R13 = 47к):", "вариант");
+  if (!title) return;
+  const id = nextId("v", (base.variants || []).map((v) => v.id));
+  const d = st.variant ? variantDiff(base, st.eff) : { parts: {}, ports: {} };  // новый вариант — копия текущего
+  change(() => { (base.variants ||= []).push({ id, title, parts: d.parts, ports: d.ports }); }, { ref: st.ref });
+  setVariant(id);
+}
+function deleteVariant() {
+  const base = baseBoard(), vid = st.variant;
+  const users = (st.schematic?.instances || []).filter((i) => i.board === st.ref && i.variant === vid).map((i) => i.id);
+  if (!confirm(`Удалить вариант «${vid}»?` + (users.length ? ` Экземпляры ${users.join(", ")} вернутся к базовой макетке.` : ""))) return;
+  change(() => {
+    base.variants = base.variants.filter((v) => v.id !== vid);
+    for (const i of st.schematic?.instances || []) if (i.board === st.ref && i.variant === vid) { delete i.variant; st.dirty.add("#schematic"); }
+  }, { ref: st.ref });
+  setVariant(null);
+}
+function variantBar(box) {
+  const base = baseBoard(), vs = base.variants || [];
+  const opts = [["", "базовая"], ...vs.map((v) => [v.id, v.title || v.id])];
+  box.append(el("div", { class: "variantbar" + (st.variant ? " on" : "") },
+    el("div", { class: "row" }, el("b", {}, "Вариант"), selectBox(opts, st.variant || "", setVariant),
+      el("button", { title: "Новый вариант: небольшие изменения этой макетки (копия текущего)", onclick: addVariant }, "+ вариант")),
+    st.variant ? el("div", { class: "row" },
+      inp(findVariant(base, st.variant)?.title, (v) => change(() => (findVariant(base, st.variant).title = v), { ref: st.ref }), { title: "название варианта" }),
+      el("button", { title: "Сохранить вариант как отдельный файл макетки", onclick: () => saveBoardAs({ detach: true }) }, "Выделить в макетку"),
+      el("button", { class: "danger", onclick: deleteVariant }, "✕")) : null,
+    el("p", { class: "muted small" }, st.variant
+      ? "Правки сейчас идут только в вариант: детали и выходы. В файле хранятся лишь отличия от базовой."
+      : "Вариант — та же макетка с небольшими отличиями (другой номинал, лишняя деталь). Экземпляр в схеме выбирает вариант.")));
+}
+// таблица номиналов: rows = [[деталь, setter(value)]]
+function valuesTable(parts, onSet, note) {
+  const kinds = ["resistor", "capacitor", "pot", "source", "diode", "led", "transistor", "dip"];
+  const list = parts.filter((p) => kinds.includes(p.kind)).sort((a, c) => kinds.indexOf(a.kind) - kinds.indexOf(c.kind) || a.id.localeCompare(c.id, "ru", { numeric: true }));
+  const wrap = el("div", { class: "values" });
+  if (note) wrap.append(el("p", { class: "muted small" }, note));
+  if (!list.length) { wrap.append(el("p", { class: "muted" }, "нет деталей с номиналом")); return wrap; }
+  const t = el("table", { class: "valtable" });
+  for (const p of list) {
+    const field = ["transistor", "dip", "diode", "led"].includes(p.kind) ? "model" : "value";
+    const ph = { resistor: "10к", capacitor: "100н", pot: "10к", source: "9,3 В", transistor: "2N3904", dip: "LM358", diode: "1N4148", led: "красный" }[p.kind];
+    const i = inp(p[field] || "", (v) => onSet(p, field, String(v).trim()), { placeholder: ph, "data-part": p.id });
+    t.append(el("tr", { class: sel.ipart === p.id || sel.part === p.id ? "sel" : "" },
+      el("td", {}, el("b", {}, p.id)), el("td", { class: "muted" }, LIB.kinds[p.kind]?.title || p.kind), el("td", {}, i)));
+  }
+  wrap.append(t);
+  return wrap;
+}
+// номинал только у одного экземпляра: правка уходит в вариант этого экземпляра (создаётся сам)
+function setInstanceValue(i, p, field, value) {
+  const base = st.boards[i.board];
+  change(() => {
+    let v = i.variant && findVariant(base, i.variant);
+    if (!v) {
+      const ids = (base.variants || []).map((x) => x.id);
+      const id = ids.includes(i.id) ? nextId(i.id + "_", ids) : i.id;
+      v = { id, title: "для " + i.id, parts: {}, ports: {} };
+      (base.variants ||= []).push(v); i.variant = id; st.dirty.add("#schematic");
+    }
+    const cur = clone(applyVariant(base, v.id).parts.find((x) => x.id === p.id) || p);
+    if (value) cur[field] = value; else delete cur[field];
+    const orig = base.parts.find((x) => x.id === p.id);
+    if (orig && JSON.stringify(orig) === JSON.stringify(cur)) delete v.parts[p.id]; else v.parts[p.id] = cur;
+  }, { ref: i.board });
 }
 function newSchematic() {
   if (st.dirty.size && !confirm("Есть несохранённые изменения. Начать новую схему?")) return;
@@ -323,6 +520,18 @@ function inp(value, onchange, attrs = {}) {
   if (attrs.type === "checkbox") i.checked = !!value;
   return i;
 }
+// виды экземпляра на схеме: полная макетка, свёрнутая (блок), упрощённая (только управляющие выходы)
+const VIEWS = [
+  ["full", "полная", "макетка целиком"],
+  ["block", "свёрнутая", "блок: управляющие и подключённые выходы"],
+  ["simple", "упрощённая", "блок только с управляющими выходами (⚑)"],
+];
+const viewName = (v) => (VIEWS.find((x) => x[0] === v) || VIEWS[0])[1];
+function viewSwitch(value, onchange) {
+  return el("div", { class: "seg" }, VIEWS.map(([v, t, d]) =>
+    el("button", { class: v === (value || "full") ? "on" : "", title: d, onclick: () => onchange(v) }, t)));
+}
+
 function selectBox(options, value, onchange) {
   const s = el("select", {}, options.map(([v, t]) => el("option", { value: v }, t)));
   s.value = value ?? ""; s.addEventListener("change", () => onchange(s.value)); return s;
@@ -331,8 +540,41 @@ function textarea(value, onchange, attrs = {}) {
   const t = el("textarea", attrs); t.value = value || ""; t.onchange = () => onchange(t.value); return t;
 }
 
+// разделы правой панели (по заголовкам h3) сворачиваются; состояние запоминается
+const COLLAPSED_KEY = "bb.inspector.collapsed";
+let collapsed = new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]"));
+const sectionKey = (h) => st.mode + ":" + h.textContent.replace(/\(.*?\)/g, "").replace(/\s+\S*\d\S*$/, "").trim();
+function makeCollapsible(box) {
+  const kids = [...box.children];
+  let sec = null;
+  for (const k of kids) {
+    if (k.tagName === "H3") {
+      const key = sectionKey(k);
+      const sec2 = el("section", { class: "fold isec" + (collapsed.has(key) ? " collapsed" : "") });
+      const body = el("div", { class: "fold-body" });
+      k.classList.add("isec-head"); k.title = "свернуть / развернуть (Alt — все разделы)";
+      k.addEventListener("click", (e) => {
+        const close = !sec2.classList.contains("collapsed");
+        const targets = e.altKey ? [...box.querySelectorAll(".isec")] : [sec2];
+        for (const s2 of targets) {
+          s2.classList.toggle("collapsed", close);
+          const kk = sectionKey(s2.querySelector(".isec-head"));
+          close ? collapsed.add(kk) : collapsed.delete(kk);
+        }
+        localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+      });
+      box.insertBefore(sec2, k); sec2.append(k, body); sec2._body = body; sec = sec2;
+    } else if (sec) sec._body.append(k);
+  }
+}
+
 function renderInspector() {
-  const box = $("#inspector"); box.innerHTML = "";
+  const box = $("#inspector");
+  inspectorBody(box);
+  makeCollapsible(box);
+}
+function inspectorBody(box) {
+  box.innerHTML = "";
   if (st.mode === "board") {
     const b = curBoard(); if (!b) return;
     const p = sel.part && b.parts.find((x) => x.id === sel.part);
@@ -344,13 +586,15 @@ function renderInspector() {
   if (sel.port) return inspectEndpoint(box, sel.port);
   if (sel.inst && inst(sel.inst)) return inspectInstance(box, inst(sel.inst));
   box.append(el("h3", {}, "Схема"),
-    el("div", { class: "grid" }, field("название", inp(st.schematic.name, (v) => changeSch(() => (st.schematic.name = v))))),
+    el("div", { class: "grid" },
+      field("название", inp(st.schematic.name, (v) => changeSch(() => (st.schematic.name = v)))),
+      field("вид всех", viewSwitch(null, (v) => changeSch(() => st.schematic.instances.forEach((x) => (x.view = v)))))),
     el("h3", {}, "Как пользоваться"),
     el("ul", { class: "muted help" },
       el("li", {}, "Макетки — отдельные файлы. «+ в схему» у файла слева добавляет экземпляр; одну макетку можно добавить много раз (P1, P2 …)."),
       el("li", {}, "Связи не рисуются проводами: у выхода пишется, куда он подключён (⇄ ESP.IO34). Наведите на выход — подсветится его пара."),
       el("li", {}, "«Соединить кликами»: клик по одному выходу, потом по другому."),
-      el("li", {}, "Экземпляр можно свернуть в блок: останутся управляющие и подключённые выходы."),
+      el("li", {}, "Вид экземпляра (V — переключить): полная — макетка целиком; свёрнутая — блок с управляющими и подключёнными выходами; упрощённая — блок только с управляющими (⚑). Управляющие выходы отмечаются галочкой «упр.» в свойствах выхода на макетке."),
       el("li", {}, "Двойной клик по экземпляру — редактировать его макетку."),
       el("li", {}, "Колесо — масштаб, перетаскивание фона — сдвиг, перетаскивание макетки — перестановка. R — поворот, Del — удалить, Ctrl+Z/Ctrl+S.")));
 }
@@ -361,7 +605,9 @@ function inspectInstance(box, i) {
   box.append(el("div", { class: "grid" },
     field("id", inp(i.id, (v) => renameInstance(i, String(v).trim()))),
     field("макетка", el("span", { class: "muted" }, i.board)),
-    field("вид", selectBox([["full", "макетка целиком"], ["block", "блок с выходами"]], i.view, (v) => changeSch(() => (i.view = v)))),
+    field("вид", viewSwitch(i.view, (v) => changeSch(() => (i.view = v)))),
+    field("вариант", selectBox([["", "базовая"], ...((st.boards[i.board]?.variants) || []).map((v) => [v.id, v.title || v.id])], i.variant || "",
+      (v) => changeSch(() => { if (v) i.variant = v; else delete i.variant; }))),
     field("x, y", el("div", { class: "row" },
       inp(i.position[0], (v) => changeSch(() => (i.position[0] = v)), { type: "number", style: "width:5em" }),
       inp(i.position[1], (v) => changeSch(() => (i.position[1] = v)), { type: "number", style: "width:5em" })))));
@@ -381,16 +627,23 @@ function inspectInstance(box, i) {
     }
     box.append(ul);
   }
+  if (b) {
+    box.append(el("h3", {}, `Номиналы ${i.id}`));
+    const shared = (st.schematic.instances || []).filter((x) => x !== i && x.board === i.board && (x.variant || "") === (i.variant || "")).map((x) => x.id);
+    box.append(valuesTable(b.parts, (p, f, v) => setInstanceValue(i, p, f, v),
+      i.variant ? `Меняется вариант «${i.variant}»${shared.length ? " (он же у " + shared.join(", ") + ")" : ""}. Для всех экземпляров — в «Редактировать макетку».`
+        : "Правка здесь меняет только " + i.id + " (создаётся вариант). Для всех экземпляров — в «Редактировать макетку»."));
+  }
   box.append(el("div", { class: "row" },
-    el("button", { onclick: () => openBoard(i.board) }, "Редактировать макетку"),
-    el("button", { onclick: () => duplicateInstance(i) }, "Ещё экземпляр"),
+    el("button", { onclick: () => openBoard(i.board, i.variant, i.id) }, i.variant ? "Редактировать вариант" : "Редактировать макетку"),
+    el("button", { title: "Копия попадает во все множественные связи этого экземпляра; одиночные не копируются", onclick: () => duplicateInstance(i) }, "Копировать со связями"),
     el("button", { class: "danger", onclick: () => deleteInstance(i) }, "Удалить из схемы")));
   if (b && Object.values(st.schematic.instances).filter((x) => x.board === i.board).length > 1)
     box.append(el("p", { class: "muted" }, "Макетка общая для нескольких экземпляров: правка меняет их все."));
 }
 function linksOf() {
   const m = {};
-  for (const l of st.schematic?.links || []) { (m[l.from] ||= []).push(l.to); (m[l.to] ||= []).push(l.from); }
+  for (const l of st.schematic?.links || []) { const e = linkEnds(l); for (const x of e) (m[x] ||= []).push(...e.filter((y) => y !== x)); }
   return m;
 }
 function renameInstance(i, v) {
@@ -399,22 +652,28 @@ function renameInstance(i, v) {
   const old = i.id;
   changeSch(() => {
     i.id = v;
-    const fix = (e) => (e.startsWith(old + ".") ? v + e.slice(old.length) : e);
-    for (const l of st.schematic.links) { l.from = fix(l.from); l.to = fix(l.to); }
-    st.schematic.ground = st.schematic.ground.map(fix);
+    mapEnds((e) => (e.startsWith(old + ".") ? v + e.slice(old.length) : e));
     sel = { inst: v };
   });
 }
 function duplicateInstance(i) {
+  // копия добавляется во все множественные связи исходного экземпляра; одиночные связи не копируются
   const id = nextId(i.id.replace(/\d+$/, "") || "P", st.schematic.instances.map((x) => x.id));
-  changeSch(() => st.schematic.instances.push({ ...JSON.parse(JSON.stringify(i)), id, position: [i.position[0], i.position[1] + 300] }));
+  const pos = i.position || [0, 0];
+  changeSch(() => {
+    st.schematic.instances.push({ ...clone(i), id, position: [pos[0], pos[1] + (i.view && i.view !== "full" ? 250 : 620)] });
+    for (const l of st.schematic.links) if (isMulti(l)) {
+      for (const e of l.ends.filter((e) => e.startsWith(i.id + "."))) { const ne = id + e.slice(i.id.length); if (!l.ends.includes(ne)) l.ends.push(ne); }
+    }
+  });
   select({ inst: id });
 }
 function deleteInstance(i) {
   if (!confirm(`Убрать ${i.id} из схемы вместе с его связями? Файл макетки останется.`)) return;
   changeSch(() => {
     st.schematic.instances = st.schematic.instances.filter((x) => x !== i);
-    st.schematic.links = st.schematic.links.filter((l) => !l.from.startsWith(i.id + ".") && !l.to.startsWith(i.id + "."));
+    mapEnds((e) => (e.startsWith(i.id + ".") ? null : e));
+    st.schematic.links = st.schematic.links.filter((l) => linkEnds(l).length >= 2 || isMulti(l));
     sel = {};
   });
 }
@@ -427,48 +686,73 @@ function inspectEndpoint(box, ep) {
   box.append(el("h3", {}, "Подключён к"));
   const ul = el("ul", { class: "list small" });
   st.schematic.links.forEach((l, n) => {
-    if (l.from !== ep && l.to !== ep) return;
-    const other = l.from === ep ? l.to : l.from;
-    ul.append(el("li", { onclick: () => select({ port: other }) }, "⇄ " + other,
-      el("span", { class: "x", onclick: (e) => { e.stopPropagation(); changeSch(() => st.schematic.links.splice(n, 1)); } }, "✕")));
+    if (!linkEnds(l).includes(ep)) return;
+    if (isMulti(l)) {
+      ul.append(el("li", { class: "multi", onclick: () => select({ link: n }) }, el("b", {}, "⇶ " + (l.name || "связь")), ` ×${l.ends.length}`,
+        el("span", { class: "x", title: "убрать этот выход из множественной связи", onclick: (e) => { e.stopPropagation(); changeSch(() => (l.ends = l.ends.filter((x) => x !== ep))); } }, "✕")));
+    } else {
+      const other = l.from === ep ? l.to : l.from;
+      ul.append(el("li", { onclick: () => select({ port: other }) }, "⇄ " + other,
+        el("span", { class: "x", onclick: (e) => { e.stopPropagation(); changeSch(() => st.schematic.links.splice(n, 1)); } }, "✕")));
+    }
   });
   if (!peers.length) ul.append(el("li", { class: "muted" }, "ни к чему"));
   box.append(ul);
   const s = selectBox(endpoints().filter((e) => e !== ep && !peers.includes(e)).map((e) => [e, e]), "", () => {});
-  box.append(el("div", { class: "row" }, s, el("button", { onclick: () => s.value && changeSch(() => st.schematic.links.push({ from: ep, to: s.value })) }, "+ связь")));
+  box.append(el("div", { class: "row" }, s, el("button", { title: "одиночная связь: при копировании экземпляра не переносится", onclick: () => s.value && changeSch(() => st.schematic.links.push({ from: ep, to: s.value })) }, "+ связь")));
+  const multis = st.schematic.links.map((l, n) => [l, n]).filter(([l]) => isMulti(l) && !l.ends.includes(ep));
+  const ms = selectBox(multis.map(([l, n]) => [String(n), `${l.name || "связь"} (${l.ends.length})`]), "", () => {});
+  box.append(el("div", { class: "row" }, ms,
+    el("button", { disabled: !multis.length, onclick: () => ms.value !== "" && changeSch(() => st.schematic.links[+ms.value].ends.push(ep)) }, "+ в множественную"),
+    el("button", { title: "Новая множественная связь (шина): при копировании экземпляра копия добавляется в неё сама", onclick: () => {
+      const nm = prompt("Имя множественной связи (например 3V3, GND):", name); if (!nm) return;
+      changeSch(() => st.schematic.links.push({ name: nm, ends: [ep] }));
+      select({ link: st.schematic.links.length - 1 });
+    } }, "+ новая множественная")));
   box.append(el("div", { class: "row" }, el("button", { onclick: () => select({ inst: iid }) }, "← к " + iid)));
 }
 function inspectLink(box, n) {
   const l = st.schematic.links[n];
   const eps = endpoints().map((e) => [e, e]);
-  box.append(el("h3", {}, "Связь"), el("div", { class: "grid" },
-    field("от", selectBox(eps, l.from, (v) => changeSch(() => (l.from = v)))),
-    field("к", selectBox(eps, l.to, (v) => changeSch(() => (l.to = v)))),
-    field("подпись", inp(l.label, (v) => changeSch(() => (l.label = v || undefined))))));
+  if (isMulti(l)) {
+    box.append(el("h3", {}, "Множественная связь"), el("div", { class: "grid" },
+      field("имя", inp(l.name, (v) => changeSch(() => (l.name = v || undefined))))));
+    box.append(el("p", { class: "muted small" }, "Все концы соединены между собой. При копировании экземпляра копия добавляется сюда сама."));
+    const ul = el("ul", { class: "list small" });
+    l.ends.forEach((e, k) => ul.append(el("li", { onclick: () => select({ port: e }), onmouseenter: () => highlight({ ports: [e] }), onmouseleave: () => highlight() }, e,
+      el("span", { class: "x", onclick: (ev) => { ev.stopPropagation(); changeSch(() => l.ends.splice(k, 1)); } }, "✕"))));
+    box.append(ul);
+    const s = selectBox(eps.filter(([e]) => !l.ends.includes(e)), "", () => {});
+    box.append(el("div", { class: "row" }, s, el("button", { onclick: () => s.value && changeSch(() => l.ends.push(s.value)) }, "+ выход")));
+  } else {
+    box.append(el("h3", {}, "Одиночная связь"), el("div", { class: "grid" },
+      field("от", selectBox(eps, l.from, (v) => changeSch(() => (l.from = v)))),
+      field("к", selectBox(eps, l.to, (v) => changeSch(() => (l.to = v)))),
+      field("подпись", inp(l.label, (v) => changeSch(() => (l.label = v || undefined))))));
+    box.append(el("p", { class: "muted small" }, "Одиночная связь при копировании экземпляра не переносится. Сделайте её множественной, если копии должны подключаться сюда же (питание, земля, общая шина)."));
+    box.append(el("div", { class: "row" }, el("button", { onclick: () => {
+      const nm = prompt("Имя множественной связи:", l.from.split(".")[1] || "шина"); if (!nm) return;
+      changeSch(() => (st.schematic.links[n] = { name: nm, ends: [l.from, l.to] }));
+    } }, "Сделать множественной")));
+  }
   box.append(el("div", { class: "row" }, el("button", { class: "danger", onclick: () => { changeSch(() => st.schematic.links.splice(n, 1)); sel = {}; refresh(); } }, "Удалить связь")));
 }
-
-// ---- режим макетки
 function inspectBoard(box, b) {
+  variantBar(box);
+  addPartSection(box, b);
+  box.append(el("h3", {}, "Номиналы"));
+  box.append(valuesTable(b.parts, (p, f, v) => changeBoard(() => { if (v) p[f] = v; else delete p[f]; }),
+    st.variant ? "Меняется только этот вариант." : (st.schematic ? "Меняется у всех экземпляров этой макетки, кроме тех, где деталь переопределена вариантом." : null)));
   box.append(el("h3", {}, "Макетка"));
-  box.append(el("div", { class: "grid" },
+  box.append(el("div", { class: st.variant ? "grid disabled" : "grid" },
     field("id", inp(b.id, (v) => { if (badId(v)) return alert("id без точек и пробелов"); changeBoard(() => (b.id = v)); })),
     field("название", inp(b.title, (v) => changeBoard(() => (b.title = v)))),
     field("рядов", inp(b.rows, (v) => changeBoard(() => (b.rows = Math.max(2, Math.min(200, v | 0)))), { type: "number", min: 2, max: 200 })),
     field("шины ±", inp(b.rails !== false, (v) => changeBoard(() => (b.rails = v)), { type: "checkbox" })),
     field("шины разрезаны", inp(!!b.split_rails, (v) => changeBoard(() => (b.split_rails = v)), { type: "checkbox" }))));
   box.append(el("label", { class: "muted" }, "подзаголовок листа"), textarea(b.description, (v) => changeBoard(() => (b.description = v)), { style: "min-height:34px" }));
+  blockSection(box, b);
 
-  box.append(el("h3", {}, "Добавить деталь (кликами по отверстиям)"));
-  box.append(el("div", { class: "grid" },
-    field("номинал", inp(pv.value, (v) => (pv.value = v), { placeholder: "10к / 100н / 9,3 В" })),
-    field("модель", inp(pv.model, (v) => (pv.model = v), { placeholder: "LM358 / 2N3904" })),
-    field("ножек DIP", inp(pv.dipSize, (v) => (pv.dipSize = v), { type: "number", min: 4, max: 40, step: 2 })),
-    field("ESP32", selectBox(Object.entries(LIB.presets).map(([k, v]) => [k, v.title]), pv.preset, (v) => (pv.preset = v))),
-    field("текст метки", inp(pv.text, (v) => (pv.text = v), { placeholder: "+9,3 В" }))));
-  const pal = el("div", { class: "palette" });
-  for (const [k, d] of Object.entries(LIB.kinds)) pal.append(el("button", { onclick: () => startPlace(b, k) }, d.title));
-  box.append(pal);
 
   box.append(el("h3", {}, "Выходы (точка или плашка с именем и цветом)"));
   for (const port of b.ports) box.append(portCard(b, port));
@@ -490,6 +774,110 @@ function inspectBoard(box, b) {
     el("button", { onclick: downloadSheet }, "⇩ SVG листа сборки"),
     el("button", { onclick: () => download(`${slug(b.id)}.board.json`, JSON.stringify(b, null, 1)) }, "⇩ JSON")));
 }
+// ---- вид макетки-блоком на схеме (свёрнутая / упрощённая): board.block
+const SIDES = [["auto", "авто"], ["left", "← слева"], ["right", "справа →"], ["top", "↑ сверху"], ["bottom", "↓ снизу"]];
+function blockSideOf(b, port) {
+  const s = (b.block?.sides || {})[port.name];
+  if (["left", "right", "top", "bottom"].includes(s)) return s;
+  return ["in", "power", "gnd"].includes(port.dir || "") ? "left" : "right";
+}
+function blockOrdered(b) {
+  const order = b.block?.order || [], rank = (n) => (order.includes(n) ? order.indexOf(n) : order.length);
+  return b.ports.map((p, k) => [p, k]).sort((x, y) => rank(x[0].name) - rank(y[0].name) || x[1] - y[1]).map((x) => x[0]);
+}
+function cleanBlock(b) {
+  const k = b.block; if (!k) return;
+  for (const f of ["shape", "width", "fill", "label"]) if (k[f] === "" || k[f] == null) delete k[f];
+  if (k.sides) { for (const n of Object.keys(k.sides)) if (k.sides[n] === "auto") delete k.sides[n]; if (!Object.keys(k.sides).length) delete k.sides; }
+  if (k.order && !k.order.length) delete k.order;
+  if (!Object.keys(k).length) delete b.block;
+}
+const setBlock = (b, fn) => changeBoard(() => { b.block = b.block || {}; fn(b.block); cleanBlock(b); });
+function moveBlockPort(b, port, dir) {
+  const list = blockOrdered(b), side = blockSideOf(b, port);
+  const same = list.filter((p) => blockSideOf(b, p) === side), k = same.indexOf(port), other = same[k + dir];
+  if (!other) return;
+  const names = list.map((p) => p.name), a = names.indexOf(port.name), z = names.indexOf(other.name);
+  [names[a], names[z]] = [names[z], names[a]];
+  setBlock(b, (blk) => (blk.order = names));
+}
+function blockSection(box, b) {
+  const blk = b.block || {}, off = !!st.variant;
+  box.append(el("h3", {}, "Блок на схеме"));
+  box.append(el("p", { class: "muted small" }, "Так макетка выглядит на схеме в видах «свёрнутая» и «упрощённая». Свёрнутая показывает управляющие и подключённые выходы, упрощённая — только управляющие (⚑)." + (off ? " Настраивается у базовой макетки." : "")));
+  const shapes = Object.entries(LIB.block_shapes || { rect: "прямоугольник" });
+  box.append(el("div", { class: off ? "grid disabled" : "grid" },
+    field("форма", selectBox(shapes, blk.shape || "rect", (v) => setBlock(b, (k) => (k.shape = v === "rect" ? "" : v)))),
+    field("ширина", inp(blk.width || 9, (v) => setBlock(b, (k) => (k.width = +v === 9 ? "" : Math.max(4, Math.min(60, +v || 9)))), { type: "number", min: 4, max: 60, title: "в шагах отверстий; растёт сама, если подписи не влезают" })),
+    field("фон", inp(blk.fill || "#ffffff", (v) => setBlock(b, (k) => (k.fill = v === "#ffffff" ? "" : v)), { type: "color", style: "width:2.4em;flex:none" })),
+    field("подпись", inp(blk.label || "", (v) => setBlock(b, (k) => (k.label = v)), { placeholder: b.title || b.id, title: "вторая строка блока (по умолчанию — название макетки)" }))));
+  const t = el("table", { class: "valtable blocktable" + (off ? " disabled" : "") });
+  for (const p of blockOrdered(b)) {
+    const side = (blk.sides || {})[p.name] || "auto";
+    t.append(el("tr", {},
+      el("td", {}, el("span", { class: "swatch", style: `background:${portColor(p)}` }), el("b", {}, p.name)),
+      el("td", {}, el("label", { title: "управляющий: виден и в упрощённом виде" },
+        inp(!!p.control, (v) => changeBoard(() => { if (v) p.control = true; else delete p.control; }), { type: "checkbox" }), "⚑")),
+      el("td", {}, selectBox(SIDES, side, (v) => setBlock(b, (k) => { k.sides = k.sides || {}; k.sides[p.name] = v; }))),
+      el("td", { class: "nowrap" },
+        el("button", { class: "mini", title: "выше / левее", onclick: () => moveBlockPort(b, p, -1) }, "↑"),
+        el("button", { class: "mini", title: "ниже / правее", onclick: () => moveBlockPort(b, p, 1) }, "↓"))));
+  }
+  box.append(t);
+  const prev = el("div", { class: "blockprev" }, el("span", { class: "muted small" }, "превью…"));
+  box.append(prev);
+  const data = clone(b); delete data.variant;
+  Promise.all(["all", "simple"].map((view) => api("/api/render", { mode: "block", board: data, view }).catch(() => null)))
+    .then(([a, z]) => {
+      prev.innerHTML = "";
+      const fig = (r, cap) => { const d = el("div"); d.innerHTML = r.svg; return el("figure", {}, d, el("figcaption", {}, cap)); };
+      if (a) prev.append(fig(a, "все выходы"));
+      if (z) prev.append(fig(z, "упрощённая"));
+    });
+}
+
+// «Добавить деталь»: палитра, а при выбранной детали — карточка её будущего номинала
+let newPartFocus = "";
+function addPartSection(box, b) {
+  box.append(el("h3", {}, "Добавить деталь"));
+  const pal = el("div", { class: "palette" });
+  for (const [k, d] of Object.entries(LIB.kinds)) pal.append(el("button", { onclick: () => startPlace(b, k) }, d.title));
+  box.append(pal);
+  const placing = tool.type === "place" && !tool.existing;
+  if (!placing) { box.append(el("p", { class: "muted small" }, "Выберите деталь — откроется её номинал; задайте его, затем кликайте по отверстиям.")); return; }
+  const k = tool.kind, f = NEW_PART_FIELDS[k], nv = newPartVal(k);
+  const card = el("div", { class: "newpart" },
+    el("div", { class: "newpart-title" }, el("b", {}, `${LIB.kinds[k]?.title || k} ${tool.id}`),
+      el("span", { class: "muted" }, ` · ножка ${tool.pinNames[tool.picked.length] || tool.picked.length + 1} из ${tool.need}`)));
+  let focusEl = null;
+  const keys = (i) => i.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") i.blur();
+    if (e.key === "Escape") { i.blur(); setTool({ type: "select" }); }
+  });
+  if (f) {
+    const [key, label, ph, quick] = f;
+    const i = inp(nv[key] || "", (v) => { nv[key] = String(v).trim(); setTool(tool); }, { placeholder: ph, title: "Получит следующая поставленная деталь этого вида" });
+    i.addEventListener("input", () => (nv[key] = i.value.trim()));
+    keys(i); focusEl = i;
+    card.append(el("div", { class: "grid" }, field(label, i)));
+    card.append(el("div", { class: "chips" }, quick.map((q) => el("button", { class: "mini" + (nv[key] === q ? " on" : ""),
+      onclick: () => { nv[key] = q; setTool(tool); renderInspector(); } }, q))));
+  }
+  if (k === "dip") card.append(el("div", { class: "grid" }, field("ножек", inp(pv.dipSize, (v) => (pv.dipSize = v), { type: "number", min: 4, max: 40, step: 2 }))));
+  if (k === "esp32") card.append(el("div", { class: "grid" }, field("плата", selectBox(Object.entries(LIB.presets).map(([x, v]) => [x, v.title]), pv.preset, (v) => (pv.preset = v)))));
+  if (k === "tag") {
+    const i = inp(pv.text, (v) => (pv.text = v), { placeholder: "+9,3 В" });
+    i.addEventListener("input", () => (pv.text = i.value)); keys(i); focusEl = i;
+    card.append(el("div", { class: "grid" }, field("текст", i)));
+  }
+  if (k === "wire") card.append(el("p", { class: "muted small" }, "У провода номинала нет."));
+  card.append(el("p", { class: "muted small" }, "Enter — готово, теперь кликайте по отверстиям. Номинал сохраняется для следующих таких же деталей. Esc — закончить."));
+  box.append(card);
+  // фокус в поле номинала, когда только что выбрали деталь (а не после каждой ножки)
+  const fk = `${k}:${tool.id}`;
+  if (focusEl && newPartFocus !== fk && tool.picked.length === 0) { newPartFocus = fk; setTimeout(() => { focusEl.focus(); focusEl.select(); }, 0); }
+}
+
 function portCard(b, port) {
   const dirs = Object.entries(LIB.port_dirs).map(([k, v]) => [k, v.title]);
   return el("div", { class: "portcard" + (sel.bport === port.name ? " sel" : ""), style: `border-left-color:${portColor(port)}` },
@@ -512,10 +900,8 @@ function renameBoardPort(b, port, v) {
   const old = port.name;
   changeBoard(() => (port.name = v));
   if (st.schematic) {  // переименовать во всех связях экземпляров этой макетки
-    const ids = st.schematic.instances.filter((i) => i.board === st.ref).map((i) => i.id);
-    changeSch(() => {
-      for (const l of st.schematic.links) for (const k of ["from", "to"]) for (const id of ids) if (l[k] === `${id}.${old}`) l[k] = `${id}.${v}`;
-    });
+    const ids = st.schematic.instances.filter((i) => i.board === st.ref && (!st.variant || i.variant === st.variant)).map((i) => i.id);
+    changeSch(() => mapEnds((e) => (ids.some((id) => e === `${id}.${old}`) ? e.slice(0, e.indexOf(".") + 1) + v : e)));
   }
 }
 function partPinsText(p) {
@@ -609,13 +995,11 @@ function onHole(hole) {
     let p = t.existing ? b.parts.find((x) => x.id === t.existing) : null;
     if (!p) {
       p = { id: t.id, kind: t.kind };
-      if (t.kind === "dip") { p.size = +pv.dipSize || 8; if (pv.model) p.model = pv.model; }
+      const nv = newPartVal(t.kind), f = NEW_PART_FIELDS[t.kind];
+      if (t.kind === "dip") p.size = +pv.dipSize || 8;
       else if (t.kind === "esp32") p.preset = pv.preset;
       else if (t.kind === "tag") p.text = pv.text || "метка";
-      else {
-        if (pv.value && ["resistor", "capacitor", "pot", "source"].includes(t.kind)) p.value = pv.value;
-        if (pv.model && ["transistor", "diode", "led"].includes(t.kind)) p.model = pv.model;
-      }
+      if (f && nv[f[0]]) p[f[0]] = nv[f[0]];
       b.parts.push(p);
     }
     if (t.kind === "dip" || t.kind === "esp32") p.pin1 = t.picked[0];
@@ -632,7 +1016,7 @@ function onPort(ep) {
   if (!tool.first) return setTool({ type: "connect", first: ep });
   if (tool.first === ep) return;
   const a = tool.first;
-  if (st.schematic.links.some((l) => (l.from === a && l.to === ep) || (l.from === ep && l.to === a))) return setTool({ type: "connect" });
+  if (st.schematic.links.some((l) => linkEnds(l).includes(a) && linkEnds(l).includes(ep))) return setTool({ type: "connect" });
   changeSch(() => st.schematic.links.push({ from: a, to: ep }));
   setTool({ type: "connect" });
 }
@@ -696,11 +1080,11 @@ function setupCanvas() {
     if (tool.type !== "select") return;
     const part = t.closest(".part");
     if (part && st.mode === "board") return select({ part: part.dataset.p });
-    if (part && st.mode === "schematic") return select({ inst: part.dataset.i });
+    if (part && st.mode === "schematic") { select({ inst: part.dataset.i, ipart: part.dataset.p }); $(`#inspector input[data-part="${CSS.escape(part.dataset.p)}"]`)?.focus(); return; }
   });
   wrap.addEventListener("dblclick", (e) => {
     const g = e.target.closest(".inst");
-    if (st.mode === "schematic" && g) openBoard(inst(g.dataset.i)?.board);
+    if (st.mode === "schematic" && g) { const i = inst(g.dataset.i); if (i) openBoard(i.board, i.variant, i.id); }
   });
   wrap.addEventListener("mouseover", (e) => {
     const port = e.target.closest(".port[data-port]");
@@ -734,12 +1118,14 @@ async function init() {
   LIB = await api("/api/library");
   try {
     const s = JSON.parse(localStorage.getItem("bb2.state") || "null");
-    if (s) Object.assign(st, { schematic: s.schematic, schPath: s.schPath || "", boards: s.boards || {}, dirty: new Set(s.dirty || []), mode: s.mode || "schematic", ref: s.ref });
+    if (s) Object.assign(st, { schematic: s.schematic, schPath: s.schPath || "", boards: s.boards || {}, dirty: new Set(s.dirty || []), mode: s.mode || "schematic", ref: s.ref, fromInst: s.fromInst || null });
+    if (s && s.variant && st.boards[st.ref] && findVariant(st.boards[st.ref], s.variant)) { st.variant = s.variant; st.eff = applyVariant(st.boards[st.ref], s.variant); }
     fixSel();
   } catch { /* пусто */ }
   $("#btnNewSch").onclick = newSchematic;
   $("#btnNewBoard").onclick = newBoard;
   $("#btnSave").onclick = saveAll;
+  if ($("#btnSaveAs")) $("#btnSaveAs").onclick = () => saveBoardAs();
   $("#btnBack").onclick = backToSchematic;
   $("#btnSheet").onclick = downloadSheet;
   $("#btnSvg").onclick = downloadView;
@@ -759,6 +1145,10 @@ async function init() {
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }
     if (e.key === "Escape") { setTool({ type: "select" }); highlight(); return; }
+    if (st.mode === "schematic" && sel.inst && k === "v") {
+      const i = inst(sel.inst), n = VIEWS.findIndex((x) => x[0] === (i.view || "full"));
+      changeSch(() => (i.view = VIEWS[(n + (e.shiftKey ? VIEWS.length - 1 : 1)) % VIEWS.length][0]));
+    }
     if (st.mode === "schematic" && sel.inst && k === "r") { const i = inst(sel.inst); changeSch(() => (i.rotation = (i.rotation + (e.shiftKey ? 270 : 90)) % 360)); }
     if (e.key === "Delete" || e.key === "Backspace") {
       if (st.mode === "board" && sel.part) { const b = curBoard(), pid = sel.part; changeBoard(() => (b.parts = b.parts.filter((x) => x.id !== pid))); select({}); }

@@ -5,6 +5,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bbkit import deps  # noqa: E402
+
+deps.ensure(str(Path(__file__).resolve()), sys.argv[1:])   # numpy и др. ставятся сами при первом запуске
 from bbkit.cli import main  # noqa: E402
 
 if __name__ == "__main__":

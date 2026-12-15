@@ -73,6 +73,10 @@ MODULE_PRESETS = {
 }
 
 # Цвет выхода по умолчанию — по направлению
+# вид макетки-блока на схеме: board["block"] = {"shape", "width", "fill", "label", "sides": {выход: сторона}, "order": [...]}
+BLOCK_SHAPES = {"rect": "прямоугольник", "chip": "микросхема (выемка сверху)", "round": "скруглённый", "module": "модуль (полоса сверху)"}
+BLOCK_SIDES = ("auto", "left", "right", "top", "bottom")
+INSTANCE_VIEWS = ("full", "block", "simple")  # полная, свёрнутая, упрощённая (только управляющие)
 PORT_DIRS = {
     "in":    {"title": "вход",    "color": "#2a9d8f"},
     "out":   {"title": "выход",   "color": "#e76f51"},
@@ -172,8 +176,15 @@ def normalize_board(b: dict) -> dict:
     b.setdefault("parts", [])
     b.setdefault("ports", [])
     b.setdefault("notes", [])
+    b.pop("variant", None)
     for p in b["parts"]:
         _normalize_part(p)
+    for v in b.get("variants", []):
+        v.setdefault("parts", {})
+        v.setdefault("ports", {})
+        for p in v["parts"].values():
+            if isinstance(p, dict):
+                _normalize_part(p)
     for port in b["ports"]:
         try:
             port["hole"] = norm_hole(port.get("hole", ""))
@@ -335,6 +346,23 @@ def validate_board(b: dict, rep: Report | None = None, where: str = "") -> Repor
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         rep.errors.append(f"{w}: повторяются имена выходов {dup}")
+    blk = b.get("block")
+    if blk is not None:
+        if not isinstance(blk, dict):
+            rep.errors.append(f"{w}: block должен быть объектом")
+        else:
+            if blk.get("shape", "rect") not in BLOCK_SHAPES:
+                rep.errors.append(f"{w}: неизвестная форма блока «{blk.get('shape')}» ({', '.join(BLOCK_SHAPES)})")
+            for n, side in (blk.get("sides") or {}).items():
+                if side not in BLOCK_SIDES:
+                    rep.errors.append(f"{w}: сторона блока «{side}» у выхода «{n}» — нужно {', '.join(BLOCK_SIDES)}")
+                if n not in names:
+                    rep.warnings.append(f"{w}: в настройке блока упомянут несуществующий выход «{n}»")
+            try:
+                if blk.get("width") is not None and not (4 <= float(blk["width"]) <= 60):
+                    rep.errors.append(f"{w}: ширина блока — от 4 до 60 шагов")
+            except (TypeError, ValueError):
+                rep.errors.append(f"{w}: ширина блока должна быть числом")
     return rep
 
 
@@ -375,11 +403,140 @@ def file_kind(data: dict) -> str:
 
 
 def board_of(inst: dict, boards: dict) -> dict | None:
-    """Макетка экземпляра: встроенная или из словаря {ссылка: макетка}."""
+    """Макетка экземпляра (встроенная или из {ссылка: макетка}) с учётом его варианта."""
     ref = inst.get("board")
-    if isinstance(ref, dict):
-        return ref
-    return boards.get(ref)
+    base = ref if isinstance(ref, dict) else boards.get(ref)
+    vid = inst.get("variant")
+    if base is None or not vid:
+        return base
+    try:
+        return apply_variant(base, vid)
+    except ProjectError:
+        return base
+
+
+# ---------------------------------------------------------------- варианты макетки
+
+def find_variant(board: dict, vid: str) -> dict | None:
+    for v in board.get("variants", []):
+        if v.get("id") == vid:
+            return v
+    return None
+
+
+def apply_variant(board: dict, vid: str) -> dict:
+    """Макетка с применённым вариантом. Вариант хранит только отличия от базовой:
+    {"id", "title", "parts": {id: деталь | null}, "ports": {имя: выход | null}}
+    — деталь/выход заменяется (или добавляется), null — удаляется."""
+    v = find_variant(board, vid)
+    if v is None:
+        raise ProjectError(f"{board.get('id')}: нет варианта «{vid}»")
+    out = copy.deepcopy({k: val for k, val in board.items() if k != "variants"})
+    for key, idk in (("parts", "id"), ("ports", "name")):
+        patch = v.get(key) or {}
+        items = []
+        seen = set()
+        for it in out.get(key, []):
+            k = it.get(idk)
+            if k in patch:
+                seen.add(k)
+                if patch[k] is not None:
+                    items.append(copy.deepcopy(patch[k]))
+            else:
+                items.append(it)
+        for k, it in patch.items():
+            if k not in seen and it is not None:
+                items.append(copy.deepcopy(it))
+        out[key] = items
+    for p in out["parts"]:
+        _normalize_part(p)
+    out["variant"] = vid
+    out["variant_title"] = v.get("title") or vid
+    out["title"] = f"{board.get('title') or board.get('id')} · {v.get('title') or vid}"
+    return out
+
+
+def variant_diff(base: dict, eff: dict) -> dict:
+    """Обратная операция: отличия eff от base в формате варианта (parts/ports)."""
+    out = {}
+    for key, idk in (("parts", "id"), ("ports", "name")):
+        b = {it.get(idk): it for it in base.get(key, [])}
+        e = {it.get(idk): it for it in eff.get(key, [])}
+        d = {k: copy.deepcopy(v) for k, v in e.items() if b.get(k) != v}
+        d.update({k: None for k in b if k not in e})
+        out[key] = d
+    return out
+
+
+def detach_variant(board: dict, vid: str, new_id: str) -> dict:
+    """Вариант -> самостоятельная макетка (для отдельного файла)."""
+    v = find_variant(board, vid)
+    eff = apply_variant(board, vid)
+    eff.pop("variant", None)
+    eff.pop("variant_title", None)
+    eff["id"] = new_id
+    eff["title"] = f"{board.get('title') or board.get('id')} · {(v or {}).get('title') or vid}"
+    eff["format"] = BOARD_FORMAT
+    return eff
+
+
+# ---------------------------------------------------------------- связи
+
+def link_ends(link: dict) -> list[str]:
+    """Концы связи: одиночная {"from","to"} или множественная {"ends": [...], "name"}."""
+    if isinstance(link.get("ends"), list):
+        return [e for e in link["ends"] if e]
+    return [e for e in (link.get("from"), link.get("to")) if e]
+
+
+def is_multi(link: dict) -> bool:
+    return isinstance(link.get("ends"), list)
+
+
+def peer_labels(s: dict) -> dict[str, list[str]]:
+    """Что писать рядом с выходом: адрес пары для одиночной связи,
+    «имя (N)» или список остальных концов для множественной."""
+    out: dict[str, list[str]] = {}
+    for l in s.get("links", []):
+        ends = link_ends(l)
+        for e in ends:
+            others = [x for x in ends if x != e]
+            if is_multi(l) and l.get("name"):
+                lab = f"{l['name']} ({len(ends)})"
+            elif is_multi(l) and len(others) > 2:
+                lab = f"{others[0]} +{len(others) - 1}"
+            else:
+                lab = ", ".join(others)
+            if lab:
+                out.setdefault(e, []).append(lab)
+    return out
+
+
+def copy_instance(s: dict, iid: str, new_id: str | None = None, offset=(0, 300)) -> str:
+    """Копия экземпляра. Он добавляется во все множественные связи исходного,
+    одиночные связи не копируются. Возвращает id копии."""
+    src = find_instance(s, iid)
+    if src is None:
+        raise ProjectError(f"нет экземпляра «{iid}»")
+    ids = {i["id"] for i in s["instances"]}
+    if new_id is None:
+        base = re.sub(r"\d+$", "", iid) or "P"
+        n = 1
+        while f"{base}{n}" in ids:
+            n += 1
+        new_id = f"{base}{n}"
+    if new_id in ids:
+        raise ProjectError(f"экземпляр «{new_id}» уже есть")
+    dup = copy.deepcopy(src)
+    dup["id"] = new_id
+    pos = src.get("position") or [0, 0]
+    dup["position"] = [pos[0] + offset[0], pos[1] + offset[1]]
+    s["instances"].append(dup)
+    for l in s.get("links", []):
+        if is_multi(l):
+            add = [new_id + e[len(iid):] for e in l["ends"] if e.startswith(iid + ".")]
+            l["ends"] += [e for e in add if e not in l["ends"]]
+    return new_id
 
 
 def single_board_schematic(board: dict, inst_id: str | None = None) -> tuple[dict, dict]:
@@ -427,22 +584,28 @@ def validate_schematic(s: dict, boards: dict) -> Report:
         ids.add(iid)
         if i.get("rotation", 0) not in ROTATIONS:
             rep.errors.append(f"{iid}: поворот должен быть 0/90/180/270")
-        if i.get("view", "full") not in ("full", "block"):
-            rep.errors.append(f"{iid}: view должен быть full или block")
+        if i.get("view", "full") not in INSTANCE_VIEWS:
+            rep.errors.append(f"{iid}: view должен быть одним из: {', '.join(INSTANCE_VIEWS)}")
         b = board_of(i, boards)
         if b is None:
             rep.errors.append(f"{iid}: не найден файл макетки «{i.get('board')}»")
             continue
-        key = id(b)
-        if key not in seen_boards:  # одну макетку проверяем один раз, сколько бы ни было экземпляров
+        if i.get("variant") and b.get("variant") != i.get("variant"):
+            rep.errors.append(f"{iid}: у макетки нет варианта «{i.get('variant')}»")
+        ref = i.get("board") if isinstance(i.get("board"), str) and i.get("board") != "_self" else b.get("id", iid)
+        key = (str(ref), i.get("variant") or "")
+        if key not in seen_boards:  # одну макетку (вариант) проверяем один раз
             seen_boards.add(key)
-            ref = i.get("board") if isinstance(i.get("board"), str) and i.get("board") != "_self" else b.get("id", iid)
-            validate_board(b, rep, where=str(ref))
+            validate_board(b, rep, where=str(ref) + (f" [{key[1]}]" if key[1] else ""))
     eps = set(all_endpoints(s, boards))
     for n, l in enumerate(s.get("links", [])):
-        for k in ("from", "to"):
-            if l.get(k) not in eps:
-                rep.errors.append(f"связь №{n + 1}: нет такого выхода «{l.get(k)}»")
+        ends = link_ends(l) if is_multi(l) else [l.get("from"), l.get("to")]
+        name = f"связь «{l['name']}»" if l.get("name") else f"связь №{n + 1}"
+        for e in ends:
+            if e not in eps:
+                rep.errors.append(f"{name}: нет такого выхода «{e}»")
+        if is_multi(l) and len(ends) < 2:
+            rep.warnings.append(f"{name}: меньше двух концов")
     for g in s.get("ground", []):
         if g not in eps:
             rep.errors.append(f"ground: нет такого выхода «{g}»")
@@ -453,10 +616,9 @@ def links_of(s: dict) -> dict[str, list[str]]:
     """{'P1.OUT': ['ESP.IO34', ...]} — с кем связан каждый выход."""
     peers: dict[str, list[str]] = {}
     for l in s.get("links", []):
-        a, z = l.get("from"), l.get("to")
-        if a and z:
-            peers.setdefault(a, []).append(z)
-            peers.setdefault(z, []).append(a)
+        ends = link_ends(l)
+        for e in ends:
+            peers.setdefault(e, []).extend(x for x in ends if x != e)
     return peers
 
 
@@ -536,9 +698,9 @@ def netlist(s: dict, boards: dict) -> dict:
         return None
 
     for l in s.get("links", []):
-        a, z = ep_node(l.get("from")), ep_node(l.get("to"))
-        if a and z:
-            dsu.union(a, z)
+        nodes = [n for n in (ep_node(e) for e in link_ends(l)) if n]
+        for n in nodes[1:]:
+            dsu.union(nodes[0], n)
 
     labels: dict[str, list[str]] = {}
     for inst in s.get("instances", []):

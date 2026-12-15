@@ -2,62 +2,144 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Макетки p-bit — редактор</title>
+<script>/* тема до отрисовки, чтобы не мигало */try{document.documentElement.dataset.theme=localStorage.getItem("bb.ui.theme")||"light"}catch(e){}</script>
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/sim.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%223%22 fill=%22%23263040%22/%3E%3Ccircle cx=%225%22 cy=%225%22 r=%221.5%22 fill=%22%23fff%22/%3E%3Ccircle cx=%2211%22 cy=%2211%22 r=%221.5%22 fill=%22%23fff%22/%3E%3C/svg%3E">
 </head>
 <body data-mode="schematic">
 <header id="top">
-  <button id="btnBack" title="Вернуться к схеме" hidden>← к схеме</button>
-  <span id="docTitle"></span>
-  <span class="sep"></span>
-  <button id="btnNewSch" title="Новая пустая схема">Новая схема</button>
-  <button id="btnNewBoard" title="Новый файл макетки (и экземпляр в схеме, если она открыта)">Новая макетка</button>
-  <button id="btnSave" title="Сохранить схему и изменённые макетки (Ctrl+S)">Сохранить</button>
-  <span class="sep"></span>
-  <button id="btnSheet" title="Лист сборки этой макетки: 4 панели + спецификация" hidden>⇩ SVG для сборки</button>
-  <button id="btnSvg" title="Скачать то, что на экране, как SVG">⇩ SVG</button>
-  <button id="btnSpice" title="SPICE-нетлист (ngspice, LTspice…)">⇩ SPICE</button>
-  <span class="sep"></span>
-  <button id="btnUndo" title="Отменить (Ctrl+Z)">↶</button>
-  <button id="btnRedo" title="Повторить (Ctrl+Y)">↷</button>
-  <button id="btnFit" title="Показать всё">⤢</button>
+  <div class="tb-group tb-brand">
+    <button id="btnToggleLeft" class="icon ghost" title="Скрыть/показать файлы и связи ( [ )" aria-label="Левая панель"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+    <span class="brand"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="1.6" class="fill"/><circle cx="15.5" cy="15.5" r="1.6" class="fill"/><circle cx="15.5" cy="8.5" r="1.6" class="fill"/><circle cx="8.5" cy="15.5" r="1.6" class="fill"/></svg>Макетки</span>
+  </div>
+  <div class="tb-group tb-doc">
+    <button id="btnBack" class="ghost" title="Вернуться к схеме" hidden><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>к схеме</button>
+    <span id="modeChip" class="chip"></span>
+    <span id="docTitle"></span>
+  </div>
+  <div class="tb-group">
+    <button id="btnNewSch" title="Новая пустая схема"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Схема</button>
+    <button id="btnNewBoard" title="Новый файл макетки (и экземпляр в схеме, если она открыта)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Макетка</button>
+    <button id="btnSave" class="primary" title="Сохранить схему и изменённые макетки (Ctrl+S)">Сохранить</button>
+    <button id="btnSaveAs" title="Сохранить эту макетку (или вариант) в новый файл; исходная не меняется" hidden>Сохранить как…</button>
+  </div>
+  <div class="tb-group" title="Экспорт">
+    <button id="btnSheet" title="Лист сборки этой макетки: 4 панели + спецификация" hidden><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Лист сборки</button>
+    <button id="btnSvg" title="Скачать то, что на экране, как SVG"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>SVG</button>
+    <button id="btnSpice" title="SPICE-нетлист (ngspice, LTspice…)"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>SPICE</button>
+  </div>
+  <div class="tb-group">
+    <button id="btnUndo" class="icon" title="Отменить (Ctrl+Z)" aria-label="Отменить"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg></button>
+    <button id="btnRedo" class="icon" title="Повторить (Ctrl+Y)" aria-label="Повторить"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></svg></button>
+  </div>
   <span id="savedAs"></span>
+  <div class="tb-group tb-end">
+    <button id="btnTheme" class="icon ghost" title="Светлая/тёмная тема ( T )" aria-label="Тема"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/></svg></button>
+    <button id="btnHelp" class="icon ghost" title="Горячие клавиши ( ? )" aria-label="Справка"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 015 .5c0 1.7-2.5 2-2.5 3.5"/><circle cx="12" cy="17" r=".6" class="fill"/></svg></button>
+    <button id="btnToggleRight" class="icon ghost" title="Скрыть/показать свойства ( ] )" aria-label="Правая панель"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+  </div>
 </header>
 
 <aside id="left">
-  <section>
+  <section class="fold" data-fold="files">
     <h3>Папка проектов</h3>
-    <div class="row"><input id="dirInput" placeholder="/путь/к/папке"><button id="btnDir" title="Открыть папку">↵</button></div>
-    <ul id="fileList" class="list"></ul>
+    <div class="fold-body">
+      <div class="row"><input id="dirInput" placeholder="/путь/к/папке" spellcheck="false"><button id="btnDir" class="icon" title="Открыть папку" aria-label="Открыть папку"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
+      <ul id="fileList" class="list files"></ul>
+    </div>
   </section>
-  <section id="schPanel">
-    <h3>Экземпляры в схеме</h3>
-    <ul id="instList" class="list"></ul>
-    <h3>Связи выходов</h3>
-    <div class="row"><button id="btnConnect" title="Клик по выходу, затем по второму">Соединить кликами</button></div>
-    <div class="row"><select id="linkFrom"></select> ⇄ <select id="linkTo"></select><button id="btnLinkAdd">+</button></div>
-    <ul id="linkList" class="list small"></ul>
-    <h3>Земля (цепь 0 в SPICE)</h3>
-    <select id="groundSel"></select>
-  </section>
+  <div id="schPanel">
+    <section class="fold" data-fold="inst">
+      <h3>Экземпляры в схеме</h3>
+      <div class="fold-body"><ul id="instList" class="list"></ul></div>
+    </section>
+    <section class="fold" data-fold="links">
+      <h3>Связи выходов</h3>
+      <div class="fold-body">
+        <div class="row"><button id="btnConnect" class="wide" title="Клик по выходу, затем по второму ( C )"><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/></svg>Соединить кликами</button></div>
+        <div class="row link-add"><select id="linkFrom"></select><span class="muted">⇄</span><select id="linkTo"></select><button id="btnLinkAdd" class="icon" title="Добавить связь" aria-label="Добавить связь"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>
+        <ul id="linkList" class="list small"></ul>
+      </div>
+    </section>
+    <section class="fold" data-fold="ground">
+      <h3>Земля (цепь 0 в SPICE)</h3>
+      <div class="fold-body"><select id="groundSel" class="wide"></select></div>
+    </section>
+  </div>
 </aside>
+<div class="resizer" id="resizeLeft" title="Потяните, чтобы изменить ширину; двойной клик — по умолчанию"></div>
 
 <main id="canvasWrap">
   <div id="canvas"></div>
   <div id="hint"></div>
+  <div id="zoomBar" class="floating">
+    <button id="btnZoomOut" class="icon ghost" title="Отдалить ( − )" aria-label="Отдалить"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+    <button id="zoomPct" class="ghost" title="Масштаб 100% ( 0 )">100%</button>
+    <button id="btnZoomIn" class="icon ghost" title="Приблизить ( + )" aria-label="Приблизить"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <span class="vsep"></span>
+    <button id="btnFit" class="icon ghost" title="Показать всё ( F )" aria-label="Показать всё"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+  </div>
 </main>
 
+<div class="resizer" id="resizeRight" title="Потяните, чтобы изменить ширину; двойной клик — по умолчанию"></div>
 <aside id="right">
   <div id="inspector"></div>
 </aside>
 
 <footer id="status">
+  <span id="statusTool" class="chip small"></span>
   <span id="statusHover"></span>
   <span id="statusReport"></span>
 </footer>
 <div id="reportBox" hidden></div>
 
+<div id="helpBox" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-label="Горячие клавиши">
+    <div class="modal-head"><b>Как пользоваться</b><button class="icon ghost" data-close aria-label="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <div class="help-cols">
+      <div>
+        <h4>Холст</h4>
+        <dl class="keys">
+          <dt><kbd>колесо</kbd></dt><dd>масштаб под курсором</dd>
+          <dt><kbd>тянуть фон</kbd></dt><dd>сдвиг</dd>
+          <dt><kbd>F</kbd></dt><dd>показать всё</dd>
+          <dt><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></dt><dd>приблизить, отдалить, 100%</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>скрыть левую / правую панель</dd>
+          <dt><kbd>T</kbd></dt><dd>светлая / тёмная тема</dd>
+        </dl>
+        <h4>Правка</h4>
+        <dl class="keys">
+          <dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>сохранить всё</dd>
+          <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></dt><dd>отменить / повторить</dd>
+          <dt><kbd>Del</kbd></dt><dd>удалить выбранное</dd>
+          <dt><kbd>Esc</kbd></dt><dd>выйти из режима, закрыть окно</dd>
+        </dl>
+      </div>
+      <div>
+        <h4>Схема</h4>
+        <dl class="keys">
+          <dt><kbd>C</kbd></dt><dd>соединять выходы кликами</dd>
+          <dt><kbd>R</kbd> / <kbd>Shift</kbd>+<kbd>R</kbd></dt><dd>повернуть экземпляр</dd>
+          <dt><kbd>V</kbd></dt><dd>вид экземпляра: полный / свёрнутый / упрощённый</dd>
+          <dt><kbd>двойной клик</kbd></dt><dd>открыть макетку экземпляра</dd>
+          <dt><kbd>наведение</kbd></dt><dd>подсветка выхода и его пары</dd>
+        </dl>
+        <h4>Макетка</h4>
+        <dl class="keys">
+          <dt><kbd>клик по отверстию</kbd></dt><dd>подсветить цепь</dd>
+          <dt><kbd>палитра справа</kbd></dt><dd>ставить деталь кликами по отверстиям</dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script src="/static/app.js"></script>
+<script src="/static/ui.js"></script>
+<div id="sim-root"></div>
+<script src="/static/sim.js"></script>
 </body>
 </html>

@@ -1,0 +1,217 @@
+"""Терминал «как на настоящей установке»: оболочка в папке проекта, где виртуальная ESP32 видна как
+USB-порт.
+
+Порт виртуальной ESP32 — псевдотерминал (/dev/pts/N), а программы обычно ищут /dev/ttyUSB* или
+/dev/ttyACM* (или serial.tools.list_ports). Создать /dev/ttyUSB0 без прав root нельзя, поэтому
+для программ на Python в оболочке подкладывается sitecustomize.py: он добавляет виртуальный порт
+первым в результаты glob("/dev/ttyUSB*") и serial.tools.list_ports.comports(). Так
+``python3 -m pbit measure 1 2`` и подобные программы находят «стенд» сами, без --port.
+Другим программам путь порта доступен в переменных BB_VIRTUAL_SERIAL и BB_PORT, есть и симлинк.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+SHIM = r'''
+# Подложено редактором макеток (bbkit/sim/term.py): виртуальная ESP32 видна как USB-порт.
+import os as _os
+_P = _os.environ.get("BB_VIRTUAL_SERIAL")
+if _P:
+    import glob as _glob
+    _orig_glob = _glob.glob
+
+    def _bb_glob(pattern, *a, **k):
+        res = _orig_glob(pattern, *a, **k)
+        if isinstance(pattern, str) and pattern.startswith(("/dev/ttyUSB", "/dev/cu.usbserial", "/dev/cu.SLAB")) \
+                and _P not in res:
+            res = [_P] + list(res)
+        return res
+    _glob.glob = _bb_glob
+
+    import sys as _sys
+    import importlib.abc as _abc
+    import importlib.util as _util
+
+    class _BBFinder(_abc.MetaPathFinder):
+        """После импорта serial.tools.list_ports добавить виртуальный порт в comports()."""
+        def find_spec(self, name, path, target=None):
+            if name != "serial.tools.list_ports":
+                return None
+            _sys.meta_path.remove(self)
+            try:
+                spec = _util.find_spec(name)
+            finally:
+                _sys.meta_path.insert(0, self)
+            if spec is None or spec.loader is None:
+                return spec
+            orig_exec = spec.loader.exec_module
+
+            def exec_module(module):
+                orig_exec(module)
+                comports = getattr(module, "comports", None)
+                if comports is None:
+                    return
+                try:
+                    from serial.tools.list_ports_common import ListPortInfo
+                except Exception:
+                    return
+
+                def bb_comports(*a, **k):
+                    ports = [x for x in comports(*a, **k) if getattr(x, "device", None) != _P]
+                    info = ListPortInfo(_P, skip_link_detection=True) if "skip_link_detection" in \
+                        ListPortInfo.__init__.__code__.co_varnames else ListPortInfo(_P)
+                    info.description = "Virtual ESP32 (breadboard sim)"
+                    info.hwid = "USB VID:PID=10C4:EA60 SER=SIM"
+                    info.vid, info.pid = 0x10C4, 0xEA60
+                    return [info] + ports
+                module.comports = bb_comports
+            spec.loader.exec_module = exec_module
+            return spec
+    _sys.meta_path.insert(0, _BBFinder())
+'''
+
+
+def _utf8_tail(b: bytes) -> int:
+    """Сколько байт в конце b — начало ещё не дописанного символа UTF-8."""
+    for i in range(1, min(4, len(b)) + 1):
+        c = b[-i]
+        if c < 0x80:
+            return 0
+        if c >= 0xC0:
+            need = 2 if c < 0xE0 else 3 if c < 0xF0 else 4
+            return i if need > i else 0
+    return 0
+
+
+def _take_tty():
+    """В дочернем процессе после setsid: сделать pty управляющим терминалом — тогда Ctrl+C (\\x03)
+    доходит до программы на переднем плане, как в обычном терминале."""
+    import fcntl
+    import termios
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    # если сервер запущен в фоне (cmd &), SIGINT у него «игнорируется» и это наследуется — вернуть как было
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def shim_dir() -> str:
+    d = Path(tempfile.gettempdir()) / f"bb-sim-shim-{os.getuid()}"
+    d.mkdir(exist_ok=True)
+    f = d / "sitecustomize.py"
+    if not f.exists() or f.read_text() != SHIM:
+        f.write_text(SHIM)
+    return str(d)
+
+
+def shell_env(port: str | None, cwd: str) -> dict:
+    env = dict(os.environ)
+    if port:
+        env["BB_VIRTUAL_SERIAL"] = port
+        env["BB_PORT"] = port
+        pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = shim_dir() + (os.pathsep + pp if pp else "")
+    # проект «импортирован»: его корень в PYTHONPATH, как при запуске из его папки
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = pp + (os.pathsep if pp else "") + cwd
+    if sys.prefix != getattr(sys, "base_prefix", sys.prefix):     # редактор в своём venv: python3 — оттуда
+        bindir = os.path.dirname(sys.executable)
+        env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        env["VIRTUAL_ENV"] = sys.prefix
+    env["TERM"] = "dumb"
+    env["PS1"] = r"[стенд-сим] \W$ "
+    env.pop("PROMPT_COMMAND", None)
+    return env
+
+
+class Terminal:
+    """bash на псевдотерминале. Вывод копится в буфер, браузер забирает его по кусочкам."""
+
+    MAX = 2_000_000
+
+    def __init__(self, cwd: str, port: str | None):
+        import pty
+        cwd = str(Path(cwd).expanduser().resolve())
+        if not Path(cwd).is_dir():
+            raise ValueError(f"нет такой папки: {cwd}")
+        self.cwd = cwd
+        self.port = port
+        self.master, slave = pty.openpty()
+        shell = os.environ.get("BB_SHELL", "/bin/bash")
+        args = [shell, "--noprofile", "--norc", "--noediting", "-i"] if shell.endswith("bash") else [shell, "-i"]
+        self.proc = subprocess.Popen(args, cwd=cwd, env=shell_env(port, cwd), stdin=slave, stdout=slave,
+                                     stderr=slave, start_new_session=True, close_fds=True,
+                                     preexec_fn=_take_tty)
+        os.close(slave)
+        hello = f"Папка проекта: {cwd}\r\n"
+        if port:
+            hello += f"Виртуальная ESP32: {port} (программы на Python найдут её как /dev/ttyUSB*, путь также в $BB_PORT)\r\n"
+        else:
+            hello += "Без виртуального стенда.\r\n"
+        self.buf = bytearray(hello.encode())
+        self.base = 0              # сколько байт отрезано с начала буфера
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._reader, daemon=True, name="bb-term")
+        self.thread.start()
+        from ..deps import project_requirements_cmd
+        cmd = project_requirements_cmd(cwd)
+        if cmd:                     # requirements.txt проекта — в окружение редактора, на виду в терминале
+            self.write(cmd + "\n")
+
+    def _reader(self):
+        while True:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            with self.lock:
+                self.buf += data
+                if len(self.buf) > self.MAX:
+                    cut = len(self.buf) - self.MAX
+                    del self.buf[:cut]
+                    self.base += cut
+
+    def write(self, text: str):
+        os.write(self.master, text.encode())
+
+    def signal(self, name: str):
+        sig = {"int": signal.SIGINT, "term": signal.SIGTERM, "kill": signal.SIGKILL}[name]
+        if name == "int":
+            self.write("\x03")      # как Ctrl+C в терминале: процессу на переднем плане
+            return
+        try:
+            os.killpg(self.proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def read(self, pos: int) -> dict:
+        with self.lock:
+            start = max(pos - self.base, 0)
+            data = bytes(self.buf[start:])
+            end = self.base + len(self.buf)
+        cut = _utf8_tail(data)          # не резать букву пополам: неполный хвост заберём в следующий раз
+        if cut:
+            data, end = data[:-cut], end - cut
+        return {"pos": end, "text": data.decode(errors="replace"), "alive": self.proc.poll() is None,
+                "cwd": self.cwd, "port": self.port, "lost": pos < self.base}
+
+    def close(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        try:
+            os.close(self.master)
+        except OSError:
+            pass

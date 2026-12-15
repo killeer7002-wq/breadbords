@@ -122,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--spice", action="store_true")
     n.add_argument("-o", "--output")
     n.set_defaults(fn=cmd_netlist)
+    from .sim.cli import add_commands  # симуляция: sim, sim-serial, sim-params (нужен numpy)
+    add_commands(sub)
     return ap
 
 

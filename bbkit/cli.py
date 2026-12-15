@@ -1,0 +1,134 @@
+"""Командная строка: python3 tools/breadboard/bb.py <команда> ...
+
+  serve     [--dir DIR] [--port 8765] [--open]     сайт-редактор на localhost
+  render    FILE [-o OUT]                          макетка -> лист сборки (4 панели + спецификация);
+                                                   схема   -> общий вид всех экземпляров
+            --instance P1 [P2 ...]                 схема: лист сборки макетки этого экземпляра
+                                                   (одно имя) или общий вид только этих экземпляров
+            --all                                  схема: листы всех макеток + общий вид в папку OUT
+            --panels classic|single                4 панели или одна «всё вместе»
+  validate  FILE                                   проверить макетку или схему
+  netlist   FILE [--spice] [-o OUT]                цепи (JSON) или SPICE-нетлист
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import model as M
+from . import render as R
+
+HERE = Path(__file__).resolve().parent.parent
+
+
+def _write(out, text):
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(text, encoding="utf-8")
+        print(f"записано: {out}")
+    else:
+        sys.stdout.write(text)
+
+
+def _stem(path):
+    n = Path(path).name
+    for suf in (".schematic.json", ".board.json", ".json"):
+        if n.endswith(suf):
+            return n[: -len(suf)]
+    return Path(path).stem
+
+
+def cmd_render(a) -> int:
+    s, boards, kind = M.load_any(a.file)
+    stem = _stem(a.file)
+    if kind == "board":
+        b = next(iter(boards.values()))
+        _write(a.output or f"{stem}.svg", R.render_board_sheet(b, panels=a.panels))
+        return 0
+    if a.all:
+        outdir = Path(a.output or f"{stem}_svg")
+        done = set()
+        for ref, b in boards.items():
+            if ref not in done:
+                done.add(ref)
+                _write(str(outdir / f"{_stem(ref)}.svg"), R.render_board_sheet(b, panels=a.panels))
+        _write(str(outdir / f"{stem}_schematic.svg"), R.render_schematic(s, boards))
+        return 0
+    if a.instance:
+        if len(a.instance) == 1:
+            inst = M.find_instance(s, a.instance[0])
+            if inst is None:
+                print(f"нет экземпляра {a.instance[0]}; есть: {[i['id'] for i in s['instances']]}", file=sys.stderr)
+                return 2
+            _write(a.output or f"{stem}_{inst['id']}.svg",
+                   R.render_board_sheet(M.board_of(inst, boards), panels=a.panels))
+        else:
+            _write(a.output or f"{stem}_{'_'.join(a.instance)}.svg", R.render_schematic(s, boards, only=a.instance))
+        return 0
+    _write(a.output or f"{stem}_schematic.svg", R.render_schematic(s, boards))
+    return 0
+
+
+def cmd_validate(a) -> int:
+    s, boards, _ = M.load_any(a.file)
+    rep = M.validate_schematic(s, boards)
+    for e in rep.errors:
+        print("ОШИБКА:", e)
+    for w in rep.warnings:
+        print("внимание:", w)
+    print("OK" if rep.ok else f"ошибок: {len(rep.errors)}")
+    return 0 if rep.ok else 1
+
+
+def cmd_netlist(a) -> int:
+    s, boards, _ = M.load_any(a.file)
+    if a.spice:
+        _write(a.output, M.to_spice(s, boards))
+    else:
+        nl = M.netlist(s, boards)
+        _write(a.output, json.dumps({"nets": nl["nets"], "parts": nl["parts"]}, ensure_ascii=False, indent=1) + "\n")
+    return 0
+
+
+def cmd_serve(a) -> int:
+    from .server import serve
+    serve(Path(a.dir).expanduser(), port=a.port, open_browser=a.open)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="bb.py", description="Макетки p-bit: файлы макеток и схем → SVG, редактор, нетлист.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="сайт-редактор на localhost")
+    s.add_argument("--dir", default=str(HERE / "projects"), help="папка с макетками и схемами")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--open", action="store_true", help="открыть браузер")
+    s.set_defaults(fn=cmd_serve)
+    r = sub.add_parser("render", help="SVG макетки или схемы")
+    r.add_argument("file")
+    r.add_argument("--instance", nargs="+")
+    r.add_argument("--all", action="store_true")
+    r.add_argument("--panels", choices=["classic", "single"], default="classic")
+    r.add_argument("-o", "--output")
+    r.set_defaults(fn=cmd_render)
+    v = sub.add_parser("validate", help="проверить файл")
+    v.add_argument("file")
+    v.set_defaults(fn=cmd_validate)
+    n = sub.add_parser("netlist", help="электрические цепи / SPICE")
+    n.add_argument("file")
+    n.add_argument("--spice", action="store_true")
+    n.add_argument("-o", "--output")
+    n.set_defaults(fn=cmd_netlist)
+    return ap
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
+    try:
+        return a.fn(a)
+    except M.ProjectError as e:
+        print("ОШИБКА:", e, file=sys.stderr)
+        return 1

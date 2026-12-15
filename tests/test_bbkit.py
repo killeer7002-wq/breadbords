@@ -1,0 +1,146 @@
+"""python3 -m unittest discover -s tools/breadboard/tests   (или pytest tools/breadboard/tests)"""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from bbkit import model as M, render as R  # noqa: E402
+
+PBIT = {"format": "pbit-board/2", "id": "pb", "rows": 10, "parts": [
+    {"id": "R1", "kind": "resistor", "pins": ["a1", "a5"], "value": "10к"},
+    {"id": "J1", "kind": "wire", "pins": ["L-5", "b5"]},
+    {"id": "U1", "kind": "dip", "size": 8, "pin1": "e2", "model": "LM358"},
+    {"id": "C1", "kind": "capacitor", "pins": ["j1", "R−1"], "value": "100н"},
+], "ports": [{"name": "OUT", "hole": "c1", "dir": "out", "control": True},
+             {"name": "GND", "hole": "L-1", "dir": "gnd"},
+             {"name": "AUX", "hole": "j9", "dir": "io"}]}
+ESPB = {"format": "pbit-board/2", "id": "esp", "rows": 20, "parts": [
+    {"id": "ESP", "kind": "esp32", "preset": "esp32_devkit_30", "pin1": "c3"},
+    {"id": "BAT", "kind": "source", "pins": ["a19", "L-19"], "value": "9,3 В"},
+    {"id": "J1", "kind": "wire", "pins": ["a16", "L-16"]},
+], "ports": [{"name": "IO34", "hole": "a6", "dir": "in", "control": True},
+             {"name": "GND", "hole": "L-2", "dir": "gnd"}]}
+
+
+def sch():
+    s = M.normalize_schematic({"name": "t", "instances": [
+        {"id": "P1", "board": "pb.board.json"}, {"id": "P2", "board": "pb.board.json", "view": "block"},
+        {"id": "E", "board": "esp.board.json"}],
+        "links": [{"from": "P1.OUT", "to": "E.IO34"}, {"from": "P1.GND", "to": "E.GND"},
+                  {"from": "P2.GND", "to": "E.GND"}]})
+    return s, {"pb.board.json": M.normalize_board(PBIT), "esp.board.json": M.normalize_board(ESPB)}
+
+
+class TestModel(unittest.TestCase):
+    def test_norm_hole(self):
+        self.assertEqual(M.norm_hole("L−5"), "L-5")
+        self.assertEqual(M.norm_hole(" r+ 12"), "R+12")
+        self.assertEqual(M.norm_hole("A7"), "a7")
+        with self.assertRaises(M.ProjectError):
+            M.norm_hole("k3")
+
+    def test_dip_and_esp_legs(self):
+        legs = M.part_legs({"id": "U", "kind": "dip", "size": 8, "pin1": "e6"})
+        self.assertEqual([h for _, h in legs], ["e6", "e7", "e8", "e9", "f9", "f8", "f7", "f6"])
+        legs = M.part_legs({"id": "U", "kind": "dip", "size": 8, "pin1": "f9"})
+        self.assertEqual([h for _, h in legs], ["f9", "f8", "f7", "f6", "e6", "e7", "e8", "e9"])
+        legs = dict(M.part_legs({"id": "E", "kind": "esp32", "pin1": "c3"}))
+        self.assertEqual(legs["EN"], "c3")
+        self.assertEqual(legs["IO34"], "c6")
+        self.assertEqual(legs["IO23"], "h3")  # правый столбец — зеркальный c -> h
+
+    def test_validate(self):
+        s, b = sch()
+        rep = M.validate_schematic(s, b)
+        self.assertTrue(rep.ok, rep.errors)
+        s["links"].append({"from": "P1.NOPE", "to": "E.IO34"})
+        s["instances"].append({"id": "P1", "board": "pb.board.json"})
+        s["instances"].append({"id": "X", "board": "missing.board.json"})
+        rep = M.validate_schematic(s, b)
+        self.assertTrue(any("NOPE" in e for e in rep.errors))
+        self.assertTrue(any("повторяется id экземпляра" in e for e in rep.errors))
+        self.assertTrue(any("missing" in e for e in rep.errors))
+
+    def test_board_warnings(self):
+        b = M.normalize_board(PBIT)
+        b["parts"].append({"id": "R2", "kind": "resistor", "pins": ["a1", "a11"]})
+        b["parts"].append({"id": "R9", "kind": "resistor", "pins": ["a8", "e8"]})
+        rep = M.validate_board(b)
+        self.assertTrue(any("вне макетки" in e for e in rep.errors))
+        self.assertTrue(any("a1" in w for w in rep.warnings))
+        self.assertTrue(any("закорочена" in w for w in rep.warnings))
+
+    def test_netlist_instances(self):
+        s, b = sch()
+        hn = M.netlist(s, b)["hole_net"]
+        self.assertEqual(hn["P1:a1"], hn["E:c6"])        # P1.OUT -> E.IO34 -> ножка IO34 ESP
+        self.assertNotEqual(hn["P1:a1"], hn["P2:a1"])    # экземпляры не смешиваются
+        self.assertEqual(hn["P1:L-9"], "0")              # земля: выходы dir=gnd
+        self.assertEqual(hn["E:h16"], "0")               # GND2 ESP соединён с GND внутри платы
+
+    def test_spice(self):
+        s, b = sch()
+        sp = M.to_spice(s, b)
+        self.assertIn("RP1_R1 E_IO34 0 10k", sp)  # имя цепи — по выходу
+        self.assertIn("RP2_R1", sp)
+        self.assertIn("VE_BAT", sp)
+        self.assertIn("DC 9.3", sp)
+        self.assertTrue(sp.strip().endswith(".end"))
+
+    def test_files_roundtrip(self):
+        s, b = sch()
+        with tempfile.TemporaryDirectory() as d:
+            for ref, board in b.items():
+                Path(d, ref).write_text(json.dumps(board, ensure_ascii=False))
+            Path(d, "x.schematic.json").write_text(json.dumps(s, ensure_ascii=False))
+            s2, b2, kind = M.load_any(Path(d, "x.schematic.json"))
+            self.assertEqual(kind, "schematic")
+            self.assertEqual(set(b2), set(b))
+            s3, b3, kind = M.load_any(Path(d, "pb.board.json"))
+            self.assertEqual(kind, "board")
+            self.assertTrue(M.validate_schematic(s3, b3).ok)
+
+
+class TestRender(unittest.TestCase):
+    def test_schematic_all_rotations(self):
+        s, b = sch()
+        hn = M.netlist(s, b)["hole_net"]
+        for rot in (0, 90, 180, 270):
+            for i in s["instances"]:
+                i["rotation"] = rot
+            svg = R.render_schematic(s, b, interactive=True, hole_net=hn)
+            self.assertIn('data-port="P1.OUT"', svg)
+            self.assertIn('data-peers="E.IO34"', svg)
+            self.assertIn("⇄ P1.OUT", svg)          # у ESP видно, куда подключён выход
+            self.assertNotIn("<path", svg)           # связи не рисуются проводами
+            R.render_board_sheet(b["pb.board.json"], rotation=rot)
+
+    def test_block_shows_control_and_linked(self):
+        s, b = sch()
+        names = [p["name"] for p in R.block_ports(b["pb.board.json"], "P2", M.links_of(s))]
+        self.assertEqual(names, ["OUT", "GND"])     # AUX не управляющий и не подключён
+
+    def test_rotation_maps_inside(self):
+        tf = R.Tf(100, 40, 90, 10, 20)
+        self.assertEqual(tf.size, (40, 100))
+        self.assertEqual(tf.pt(0, 0), (50, 20))
+        self.assertEqual(tf.pt(100, 40), (10, 120))
+
+    def test_examples(self):
+        for f in sorted((ROOT / "projects").rglob("*.json")):
+            s, b, _ = M.load_any(f)
+            rep = M.validate_schematic(s, b)
+            self.assertTrue(rep.ok, f"{f.name}: {rep.errors}")
+            self.assertFalse(rep.warnings, f"{f.name}: {rep.warnings}")
+            R.render_schematic(s, b)
+            for board in b.values():
+                R.render_board_sheet(board)
+            M.to_spice(s, b)
+
+
+if __name__ == "__main__":
+    unittest.main()

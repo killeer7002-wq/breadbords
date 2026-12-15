@@ -1,0 +1,252 @@
+"""Локальный сайт-редактор макеток и схем: http://127.0.0.1:8765
+
+Только стандартная библиотека Python. Сервер слушает 127.0.0.1 и читает/пишет JSON
+только внутри папки проектов.
+
+Расширение: другие модули (например, симуляция) могут добавить свои адреса через
+register_get("/api/sim/", fn) / register_post("/api/sim/", fn); fn(handler, path, query_or_body)
+возвращает объект для JSON-ответа или (code, bytes, content_type).
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from urllib.parse import parse_qs, urlparse
+
+from . import model as M
+from . import render as R
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+EXTRA_GET: dict = {}
+EXTRA_POST: dict = {}
+
+
+def register_get(prefix: str, fn):
+    EXTRA_GET[prefix] = fn
+
+
+def register_post(prefix: str, fn):
+    EXTRA_POST[prefix] = fn
+
+
+class State:
+    def __init__(self, projects_dir: Path):
+        self.dir = projects_dir.resolve()
+        self.lock = threading.Lock()
+
+    def safe(self, rel: str) -> Path:
+        p = (self.dir / rel).resolve()
+        if p != self.dir and self.dir not in p.parents:
+            raise PermissionError("путь вне папки проектов")
+        return p
+
+
+def _ctx(body: dict):
+    """Из запроса -> (схема, {ссылка: макетка}). Принимает {schematic, boards} или {board}."""
+    if body.get("board") is not None and body.get("schematic") is None:
+        b = M.normalize_board(body["board"])
+        return M.single_board_schematic(b)
+    s = M.normalize_schematic(body.get("schematic") or {})
+    boards = {k: M.normalize_board(v) for k, v in (body.get("boards") or {}).items()}
+    return s, boards
+
+
+def make_handler(state: State):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "pbit-breadboard/2"
+
+        def log_message(self, fmt, *args):
+            if args and isinstance(args[0], str) and args[0].startswith(("POST /api/render", "GET /api/files")):
+                return
+            super().log_message(fmt, *args)
+
+        def _send(self, code, body: bytes, ctype: str):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+        def _err(self, msg, code=400):
+            self._json({"error": msg}, code)
+
+        def _reply(self, res):
+            if isinstance(res, tuple):
+                return self._send(*res)
+            return self._json(res)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 50_000_000:
+                raise ValueError("слишком большой запрос")
+            return json.loads((self.rfile.read(n) if n else b"{}").decode("utf-8"))
+
+        # ------------------------------------------------ GET
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                for prefix, fn in EXTRA_GET.items():
+                    if u.path.startswith(prefix):
+                        return self._reply(fn(self, u.path, q))
+                if u.path in ("/", "/index.html"):
+                    return self._static("index.html")
+                if u.path.startswith("/static/"):
+                    return self._static(u.path[len("/static/"):])
+                if u.path == "/api/library":
+                    return self._json({"kinds": M.PART_KINDS, "presets": M.MODULE_PRESETS,
+                                       "pin_names": M.DEFAULT_PIN_NAMES, "port_dirs": M.PORT_DIRS,
+                                       "board_format": M.BOARD_FORMAT, "schematic_format": M.SCHEMATIC_FORMAT,
+                                       "dir": str(state.dir)})
+                if u.path == "/api/files":
+                    return self._json({"dir": str(state.dir), "files": self._list_files()})
+                if u.path == "/api/file":
+                    return self._json(self._read_file(q.get("path", "")))
+                return self._err("нет такого адреса", 404)
+            except (PermissionError, FileNotFoundError, M.ProjectError, ValueError) as e:
+                return self._err(str(e))
+
+        def _list_files(self):
+            out = []
+            for p in sorted(state.dir.rglob("*.json")):
+                rel = p.relative_to(state.dir)
+                if any(x.startswith(".") for x in rel.parts) or not p.is_file():
+                    continue
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                kind = M.file_kind(data)
+                if kind == "unknown":
+                    continue
+                out.append({"path": rel.as_posix(), "kind": kind,
+                            "title": data.get("name") or data.get("title") or data.get("id") or ""})
+            return out
+
+        def _read_file(self, rel: str):
+            p = state.safe(rel)
+            data = json.loads(p.read_text(encoding="utf-8"))
+            kind = M.file_kind(data)
+            if kind == "schematic":
+                s = M.normalize_schematic(data)
+                boards, errors = M.resolve_boards(s, p.parent)
+                return {"path": p.relative_to(state.dir).as_posix(), "kind": kind, "data": s,
+                        "boards": boards, "errors": errors}
+            if kind == "board":
+                return {"path": p.relative_to(state.dir).as_posix(), "kind": kind, "data": M.normalize_board(data)}
+            raise M.ProjectError("это не файл макетки и не файл схемы")
+
+        def _static(self, name: str):
+            p = (WEB_DIR / name).resolve()
+            if WEB_DIR not in p.parents or not p.is_file():
+                return self._err("нет файла", 404)
+            ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            self._send(200, p.read_bytes(), ctype)
+
+        # ------------------------------------------------ POST
+        def do_POST(self):
+            u = urlparse(self.path)
+            try:
+                body = self._body()
+                for prefix, fn in EXTRA_POST.items():
+                    if u.path.startswith(prefix):
+                        return self._reply(fn(self, u.path, body))
+                if u.path == "/api/render":
+                    return self._render(body)
+                if u.path == "/api/validate":
+                    s, boards = _ctx(body)
+                    return self._json(M.validate_schematic(s, boards).as_dict())
+                if u.path == "/api/netlist":
+                    s, boards = _ctx(body)
+                    nl = M.netlist(s, boards)
+                    return self._json({"nets": nl["nets"], "parts": nl["parts"], "hole_net": nl["hole_net"]})
+                if u.path == "/api/spice":
+                    s, boards = _ctx(body)
+                    return self._send(200, M.to_spice(s, boards).encode("utf-8"), "text/plain; charset=utf-8")
+                if u.path == "/api/file":
+                    return self._json(self._save(body))
+                if u.path == "/api/dir":
+                    d = Path(str(body.get("dir", ""))).expanduser().resolve()
+                    if not d.is_dir():
+                        return self._err(f"нет такой папки: {d}")
+                    state.dir = d
+                    return self._json({"dir": str(d)})
+                return self._err("нет такого адреса", 404)
+            except (PermissionError, KeyError, ValueError, TypeError, M.ProjectError) as e:
+                return self._err(f"{type(e).__name__}: {e}")
+
+        def _save(self, body):
+            rel = str(body.get("path", "")).strip()
+            if not rel:
+                raise ValueError("не задано имя файла")
+            if not rel.endswith(".json"):
+                rel += ".json"
+            data = body.get("data")
+            kind = M.file_kind(data)
+            if kind == "schematic":
+                data = M.normalize_schematic(data)
+            elif kind == "board":
+                data = M.normalize_board(data)
+            else:
+                raise M.ProjectError("сохранять можно только макетку или схему")
+            p = state.safe(rel)
+            with state.lock:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(p.name + ".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+                tmp.replace(p)
+            return {"saved": p.relative_to(state.dir).as_posix(), "kind": kind}
+
+        def _render(self, body):
+            mode = body.get("mode", "schematic")
+            if mode in ("sheet", "board"):
+                b = M.normalize_board(body["board"])
+                s, boards = M.single_board_schematic(b)
+                rep = M.validate_schematic(s, boards)
+                if mode == "sheet":
+                    svg = R.render_board_sheet(b, panels=body.get("panels", "classic"),
+                                               rotation=int(body.get("rotation", 0)))
+                else:
+                    svg = R.render_board_interactive(b, M.netlist(s, boards)["hole_net"])
+                return self._json({"svg": svg, "report": rep.as_dict()})
+            s, boards = _ctx(body)
+            rep = M.validate_schematic(s, boards)
+            nl = M.netlist(s, boards)
+            svg = R.render_schematic(s, boards, interactive=bool(body.get("interactive")),
+                                     hole_net=nl["hole_net"], only=body.get("only"))
+            return self._json({"svg": svg, "report": rep.as_dict()})
+
+    return Handler
+
+
+def rel_join(base_file: str, ref: str) -> str:
+    """Путь ссылки на макетку относительно папки проектов: 'a/x.schematic.json' + 'boards/b.json'."""
+    return str(PurePosixPath(base_file).parent / ref)
+
+
+def serve(projects_dir: Path, port: int = 8765, open_browser: bool = False, host: str = "127.0.0.1"):
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    state = State(projects_dir)
+    httpd = ThreadingHTTPServer((host, port), make_handler(state))
+    url = f"http://{host}:{port}/"
+    print(f"Редактор макеток: {url}   (папка проектов: {state.dir})")
+    print("Остановить: Ctrl+C")
+    if open_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nостановлен")
+    finally:
+        httpd.server_close()

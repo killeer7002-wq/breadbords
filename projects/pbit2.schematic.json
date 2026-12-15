@@ -1,0 +1,67 @@
+{
+ "format": "pbit-schematic/2",
+ "name": "pbit2: два p-бита на одной макетке + ESP32",
+ "instances": [
+  {
+   "id": "B1",
+   "board": "boards/pbit2.board.json",
+   "position": [
+    0,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  },
+  {
+   "id": "ESP",
+   "board": "boards/esp32.board.json",
+   "position": [
+    560,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  }
+ ],
+ "links": [
+  {
+   "from": "B1.OUT1",
+   "to": "ESP.IO34"
+  },
+  {
+   "from": "B1.TH1",
+   "to": "ESP.IO25"
+  },
+  {
+   "from": "B1.OUT2",
+   "to": "ESP.IO35"
+  },
+  {
+   "from": "B1.TH2",
+   "to": "ESP.IO26"
+  },
+  {
+   "from": "B1.3V3",
+   "to": "ESP.3V3"
+  },
+  {
+   "from": "B1.GND",
+   "to": "ESP.GND"
+  },
+  {
+   "from": "B1.USB5V",
+   "to": "ESP.5V"
+  },
+  {
+   "from": "B1.V9_1",
+   "to": "ESP.V9"
+  },
+  {
+   "from": "B1.V9_2",
+   "to": "ESP.V9"
+  }
+ ],
+ "ground": [
+  "ESP.GND"
+ ]
+}

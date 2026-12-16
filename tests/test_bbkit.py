@@ -277,5 +277,21 @@ class TestExamples(unittest.TestCase):
             self.assertEqual(S.copy_example(st, "@examples/boards/esp32.board.json")["path"], "boards/esp32.board.json")
 
 
+class TestWideEsp(unittest.TestCase):
+    def test_wide_preset(self):
+        p = {"id": "E", "kind": "esp32", "preset": "esp32_devkit_30w", "pin1": "b3"}
+        legs = dict(M.part_legs(p))
+        self.assertEqual(legs["EN"], "b3")
+        self.assertEqual(legs["VIN"], "b17")
+        self.assertEqual(legs["IO23"], "j3")       # через 8 столбцов
+        self.assertEqual(dict(M.part_legs({**p, "right_col": "i"}))["IO23"], "i3")
+        with self.assertRaises(M.ProjectError):
+            M.part_legs({**p, "pin1": "d3"})
+        b = M.normalize_board({"id": "e", "rows": 20, "parts": [p], "ports": []})
+        svg = R.render_board_interactive(b, {})
+        self.assertIn(">D13<", svg)
+        self.assertIn(">VN<", svg)
+
+
 if __name__ == "__main__":
     unittest.main()

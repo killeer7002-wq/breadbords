@@ -58,6 +58,25 @@ MODULE_PRESETS = {
         "bus": [["GND", "GND2"]],
         "color": "#1d3557",
     },
+    # та же DevKit V1 на 30 выводов, но шире: ряды выводов на 3 отверстия дальше друг от друга
+    # (вывод 1 в b -> правый ряд в j). Подписи — как на шелкографии платы (D13, VN, VP, RX2 …);
+    # имена выводов для схемы и симуляции остаются IO13, IO39 … — те же, что у узкой.
+    "esp32_devkit_30w": {
+        "title": "ESP32 DevKit V1 (30 pin), широкая",
+        "short": "ESP32 30p W",
+        "left": ["EN", "IO36", "IO39", "IO34", "IO35", "IO32", "IO33", "IO25",
+                 "IO26", "IO27", "IO14", "IO12", "IO13", "GND", "VIN"],
+        "right": ["IO23", "IO22", "TX", "RX", "IO21", "IO19", "IO18", "IO5",
+                  "IO17", "IO16", "IO4", "IO2", "IO15", "GND2", "3V3"],
+        "bus": [["GND", "GND2"]],
+        "span": 8,
+        "labels": {"IO36": "VP", "IO39": "VN", "IO34": "D34", "IO35": "D35", "IO32": "D32", "IO33": "D33",
+                   "IO25": "D25", "IO26": "D26", "IO27": "D27", "IO14": "D14", "IO12": "D12", "IO13": "D13",
+                   "IO23": "D23", "IO22": "D22", "TX": "TX0", "RX": "RX0", "IO21": "D21", "IO19": "D19",
+                   "IO18": "D18", "IO5": "D5", "IO17": "TX2", "IO16": "RX2", "IO4": "D4", "IO2": "D2",
+                   "IO15": "D15", "GND2": "GND"},
+        "color": "#1d3557",
+    },
     "esp32_devkit_38": {
         "title": "ESP32 DevKitC (38 pin)",
         "short": "ESP32 38p",
@@ -212,7 +231,7 @@ def _normalize_part(p: dict) -> None:
 
 def module_def(part: dict) -> dict:
     d = dict(MODULE_PRESETS.get(part.get("preset", "esp32_devkit_30"), MODULE_PRESETS["esp32_devkit_30"]))
-    for k in ("left", "right", "bus", "color"):
+    for k in ("left", "right", "bus", "color", "span", "labels"):
         if k in part:
             d[k] = part[k]
     return d
@@ -247,10 +266,19 @@ def part_legs(part: dict) -> list[tuple[str, str]]:
         col, row = split_hole(part["pin1"])
         if col not in MAIN_COLS:
             raise ProjectError(f"{pid}: pin1 должен быть в поле a–j")
-        rcol = part.get("right_col") or mirror_col(col)
+        d = module_def(part)
+        rcol = part.get("right_col")
+        if not rcol and d.get("span"):
+            # ширина платы задана в пресете: правый ряд — через span столбцов от вывода 1
+            k = MAIN_COLS.index(col) + (d["span"] if col in "abcde" else -d["span"])
+            if not 0 <= k < len(MAIN_COLS):
+                lo = MAIN_COLS[: len(MAIN_COLS) - d["span"]]
+                raise ProjectError(f"{pid}: плата шириной {d['span']} столбцов не помещается — "
+                                   f"вывод 1 ставьте в {lo[0]}–{lo[-1]} (или задайте right_col)")
+            rcol = MAIN_COLS[k]
+        rcol = rcol or mirror_col(col)
         if rcol not in MAIN_COLS:
             raise ProjectError(f"{pid}: right_col должен быть буквой a–j")
-        d = module_def(part)
         legs = [(n, f"{col}{row + i}") for i, n in enumerate(d["left"])]
         legs += [(n, f"{rcol}{row + i}") for i, n in enumerate(d["right"])]
         return legs

@@ -337,3 +337,9 @@ table.blocktable.disabled { opacity: .5; pointer-events: none; }
 .exbanner button { margin-top: 5px; }
 .list.files li.empty { display: block; }
 .list.files li.empty::before { display: none; }
+/* группы файлов слева сворачиваются (тред редактора) */
+.list li.group.fgroup { cursor: pointer; display: flex; align-items: center; gap: 6px; user-select: none; }
+.list li.group.fgroup::before { content: ""; width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; transition: transform .15s; }
+.list li.group.fgroup.collapsed::before { transform: rotate(-90deg); }
+.list li.group.fgroup:hover { color: var(--fg); }
+.list li.group.fgroup .count { margin-left: auto; font-weight: 400; opacity: .7; }

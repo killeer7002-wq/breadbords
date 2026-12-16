@@ -212,6 +212,26 @@ class TestTerminal(unittest.TestCase):
             finally:
                 t.close()
 
+    def test_tab_completion(self):
+        import tempfile
+        from bbkit.sim.term import Terminal
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "мои_данные"))
+            t = Terminal(d, None)
+            try:
+                self.assertEqual(t.complete("ls мои")["items"], ["мои_данные/"])
+                self.assertIn("echo", t.complete("ech")["items"])
+                self.assertIn("$HOME", t.complete("echo $HO")["items"])
+            finally:
+                t.close()
+
+    def test_real_shell_env_has_no_virtual_port(self):
+        from bbkit.sim.term import shell_env
+        env = shell_env("/dev/pts/999", "/tmp", real=True)
+        self.assertNotIn("BB_VIRTUAL_SERIAL", env)
+        self.assertEqual(env["BB_REAL"], "1")
+        self.assertNotIn("bb-sim-shim", env.get("PYTHONPATH", ""))
+
     def test_utf8_tail(self):
         from bbkit.sim.term import _utf8_tail
         b = "жук".encode()

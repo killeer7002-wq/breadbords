@@ -1,6 +1,7 @@
 """Командная строка: python3 tools/breadboard/bb.py <команда> ...
 
-  serve     [--dir DIR] [--port 8765] [--open]     сайт-редактор на localhost
+  serve     [-d DIR] [--port 8765] [--open]       сайт-редактор на localhost
+            (bb.py -d DIR без команды — то же, что serve -d DIR)
   render    FILE [-o OUT]                          макетка -> лист сборки (4 панели + спецификация);
                                                    схема   -> общий вид всех экземпляров
             --instance P1 [P2 ...]                 схема: лист сборки макетки этого экземпляра
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from pathlib import Path
@@ -92,9 +94,18 @@ def cmd_netlist(a) -> int:
     return 0
 
 
+DEFAULT_DIR = HERE / "projects"
+
+
+def projects_dir(a) -> Path:
+    """Папка проектов: -d у команды, иначе -d перед командой, иначе $BB_PROJECTS, иначе projects/."""
+    d = getattr(a, "dir", None) or getattr(a, "gdir", None) or os.environ.get("BB_PROJECTS") or DEFAULT_DIR
+    return Path(d).expanduser().resolve()
+
+
 def cmd_serve(a) -> int:
     from .server import serve
-    serve(Path(a.dir).expanduser(), port=a.port, open_browser=a.open)
+    serve(projects_dir(a), port=getattr(a, "port", 8765), open_browser=getattr(a, "open", False))
     return 0
 
 
@@ -108,7 +119,7 @@ def cmd_examples(a) -> int:
             print("  " + f)
         print("Скопировать в свои проекты: bb.py examples --copy all  (или имя файла)")
         return 0
-    d = Path(a.dir).expanduser()
+    d = projects_dir(a)
     d.mkdir(parents=True, exist_ok=True)
     st = State(d)
     want = []
@@ -130,15 +141,17 @@ def cmd_examples(a) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bb.py", description="Макетки p-bit: файлы макеток и схем → SVG, редактор, нетлист.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument("-d", "--dir", dest="gdir", metavar="ПАПКА",
+                    help="папка проектов (по умолчанию tools/breadboard/projects); без команды — запустить редактор")
+    sub = ap.add_subparsers(dest="cmd")
     s = sub.add_parser("serve", help="сайт-редактор на localhost")
-    s.add_argument("--dir", default=str(HERE / "projects"), help="папка с макетками и схемами")
+    s.add_argument("-d", "--dir", metavar="ПАПКА", help="папка с макетками и схемами (по умолчанию projects/)")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--open", action="store_true", help="открыть браузер")
     s.set_defaults(fn=cmd_serve)
     e = sub.add_parser("examples", help="примеры из репозитория: список или копия в свои проекты")
     e.add_argument("--copy", nargs="+", metavar="ФАЙЛ", help="что скопировать (all — все схемы с их макетками)")
-    e.add_argument("--dir", default=str(HERE / "projects"), help="папка проектов")
+    e.add_argument("-d", "--dir", metavar="ПАПКА", help="папка проектов (по умолчанию projects/)")
     e.set_defaults(fn=cmd_examples)
     r = sub.add_parser("render", help="SVG макетки или схемы")
     r.add_argument("file")
@@ -162,6 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
+    if not a.cmd:  # bb.py  или  bb.py -d ПАПКА  — просто открыть редактор
+        a.fn = cmd_serve
     try:
         return a.fn(a)
     except M.ProjectError as e:

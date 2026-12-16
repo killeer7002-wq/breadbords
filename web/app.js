@@ -16,7 +16,7 @@ const el = (tag, attrs = {}, ...kids) => {
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
   }
-  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k.nodeType ? k : String(k));
+  for (const k of kids.flat(Infinity)) if (k !== null && k !== undefined && k !== false) e.append(k.nodeType ? k : String(k));
   return e;
 };
 
@@ -289,12 +289,19 @@ async function loadFiles() {
 function renderLeft() {
   const fl = $("#fileList"); fl.innerHTML = "";
   const own = st.files.filter((x) => !isEx(x.path)), ex = st.files.filter((x) => isEx(x.path));
-  const groups = [["Схемы", own.filter((x) => x.kind === "schematic")], ["Макетки", own.filter((x) => x.kind === "board")],
-    ["Примеры (только чтение)", [...ex.filter((x) => x.kind === "schematic"), ...ex.filter((x) => x.kind === "board")]]];
+  const groups = [["sch", "Схемы", own.filter((x) => x.kind === "schematic")], ["boards", "Макетки", own.filter((x) => x.kind === "board")],
+    ["examples", "Примеры (только чтение)", [...ex.filter((x) => x.kind === "schematic"), ...ex.filter((x) => x.kind === "board")]]];
+  // группы файлов сворачиваются кликом по заголовку; примеры свёрнуты, пока не открыли сами
+  const fold = JSON.parse(localStorage.getItem("bb.left.groups") || "{}");
+  const isClosed = (key) => (key in fold ? fold[key] : key === "examples" && own.length > 0);
   if (!own.length) fl.append(el("li", { class: "muted empty" }, "Своих файлов пока нет: создайте схему или макетку кнопками сверху, или откройте пример и нажмите «Копировать в мои проекты»."));
-  for (const [title, list] of groups) {
+  for (const [key, title, list] of groups) {
     if (!list.length) continue;
-    fl.append(el("li", { class: "group" }, title));
+    const closed = isClosed(key);
+    fl.append(el("li", { class: "group fgroup" + (closed ? " collapsed" : ""), title: "свернуть / развернуть",
+      onclick: () => { fold[key] = !closed; localStorage.setItem("bb.left.groups", JSON.stringify(fold)); renderLeft(); } },
+      title, el("span", { class: "count" }, String(list.length))));
+    if (closed) continue;
     for (const f of list) {
       const isOpen = f.kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
       const li = el("li", { class: (isOpen ? "sel" : "") + (isEx(f.path) ? " example" : ""), title: f.path, onclick: () => openFile(f.path) },
@@ -495,7 +502,7 @@ function valuesTable(parts, onSet, note) {
     const ph = { resistor: "10к", capacitor: "100н", pot: "10к", source: "9,3 В", transistor: "2N3904", dip: "LM358", diode: "1N4148", led: "красный" }[p.kind];
     const i = inp(p[field] || "", (v) => onSet(p, field, String(v).trim()), { placeholder: ph, "data-part": p.id });
     t.append(el("tr", { class: sel.ipart === p.id || sel.part === p.id ? "sel" : "" },
-      el("td", {}, el("b", {}, p.id)), el("td", { class: "muted" }, LIB.kinds[p.kind]?.title || p.kind), el("td", {}, i)));
+      el("td", {}, el("b", {}, p.id)), el("td", { class: "muted" }, p.label || LIB.kinds[p.kind]?.title || p.kind), el("td", {}, i)));
   }
   wrap.append(t);
   return wrap;
@@ -799,7 +806,7 @@ function inspectBoard(box, b) {
   const order = Object.keys(LIB.kinds);
   for (const p of [...b.parts].sort((a, c) => order.indexOf(a.kind) - order.indexOf(c.kind) || a.id.localeCompare(c.id, "ru", { numeric: true }))) {
     ul.append(el("li", { onclick: () => select({ part: p.id }) }, el("b", {}, p.id),
-      el("span", { class: "muted" }, `${partPinsText(p).replace(/-/g, "−")} ${p.value || p.model || p.text || ""}`),
+      el("span", { class: "muted" }, `${partPinsText(p).replace(/-/g, "−")} ${p.value || p.model || p.text || ""}${p.label ? " · " + p.label : ""}`),
       el("span", { class: "x", onclick: (e) => { e.stopPropagation(); changeBoard(() => (b.parts = b.parts.filter((x) => x !== p))); } }, "✕")));
   }
   box.append(ul);
@@ -972,12 +979,12 @@ function inspectPart(box, b, p) {
   if (p.kind === "dip") rows.push(field("ножек", inp(p.size || 8, (v) => changeBoard(() => (p.size = v)), { type: "number", min: 4, max: 40, step: 2 })));
   if (p.kind === "esp32") {
     rows.push(field("плата", selectBox(Object.entries(LIB.presets).map(([k, v]) => [k, v.title]), p.preset, (v) => changeBoard(() => (p.preset = v)))));
-    rows.push(field("правый столбец", inp(p.right_col || "", (v) => changeBoard(() => { if (/^[a-j]$/.test(v)) p.right_col = v; else delete p.right_col; }), { placeholder: "авто (зеркально)" })));
+    rows.push(field("правый столбец", inp(p.right_col || "", (v) => changeBoard(() => { if (/^[a-j]$/.test(v)) p.right_col = v; else delete p.right_col; }), { placeholder: LIB.presets[p.preset]?.span ? `авто (через ${LIB.presets[p.preset].span} столбцов)` : "авто (зеркально)" })));
   }
   if (p.kind === "tag") rows.push(field("текст", inp(p.text, (v) => changeBoard(() => (p.text = v)))));
   else if (p.kind !== "esp32") rows.push(field("номинал", inp(p.value, (v) => changeBoard(() => { if (v) p.value = v; else delete p.value; }))));
   if (["dip", "transistor", "diode", "led"].includes(p.kind)) rows.push(field("модель", inp(p.model, (v) => changeBoard(() => { if (v) p.model = v; else delete p.model; }))));
-  rows.push(field("подпись", inp(p.label, (v) => changeBoard(() => { if (v) p.label = v; else delete p.label; }), { placeholder: "напр. опора" })));
+  rows.push(field("доп. название", inp(p.label, (v) => changeBoard(() => { if (v) p.label = v; else delete p.label; }), { placeholder: "напр. опора, делитель", title: "Пишется рядом с деталью на макетке и в списках" })));
   rows.push(field("цвет", el("div", { class: "row" },
     inp(p.color || "#263040", (v) => changeBoard(() => (p.color = v)), { type: "color" }),
     el("button", { class: "mini", onclick: () => changeBoard(() => delete p.color) }, "сброс"))));
@@ -1061,7 +1068,119 @@ function svgPoint(evt) {
   const svg = $("#canvas svg"); const pt = svg.createSVGPoint(); pt.x = evt.clientX; pt.y = evt.clientY;
   return pt.matrixTransform(svg.getScreenCTM().inverse());
 }
-let drag = null;
+let drag = null, suppressClick = false;
+
+// ---- перетаскивание деталей и выходов на макетке
+// гибкие детали (провод, резистор, конденсатор, диод, светодиод, потенциометр, источник): за конец —
+// двигается одна ножка, за середину — деталь целиком; фиксированные (DIP, ESP32, транзистор, метка) —
+// только целиком. Всё прилипает к отверстиям.
+const FLEX_KINDS = ["wire", "resistor", "capacitor", "diode", "led", "pot", "source"];
+function holeCenters() {
+  const out = {};
+  for (const c of $("#canvas").querySelectorAll(".hole")) { const r = c.getBoundingClientRect(); out[c.dataset.h] = { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }
+  return out;
+}
+function nearestHole(hc, x, y, maxD) {
+  let best = null, bd = Infinity;
+  for (const [h, c] of Object.entries(hc)) { const d = Math.hypot(c.x - x, c.y - y); if (d < bd) { bd = d; best = h; } }
+  return bd <= maxD ? best : null;
+}
+function pitchPx(hc) {
+  const a = hc.a1 || Object.values(hc)[0], b = hc.a2 || Object.values(hc)[1];
+  return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 18;
+}
+// «якоря» детали: отверстия, которые надо сдвинуть при переносе целиком
+function partAnchors(p) {
+  const out = [];
+  if (Array.isArray(p.pins)) p.pins.forEach((h, i) => out.push({ get: () => h, set: (q, v) => (q.pins[i] = v), h }));
+  else if (p.pins && typeof p.pins === "object") Object.entries(p.pins).forEach(([k, h]) => out.push({ h, set: (q, v) => (q.pins[k] = v) }));
+  if (p.pin1) {
+    out.push({ h: p.pin1, set: (q, v) => (q.pin1 = v) });
+    if (p.right_col) { const row = String(p.pin1).replace(/^[a-j]/i, ""); out.push({ h: p.right_col + row, set: (q, v) => (q.right_col = String(v).replace(/\d+$/, "")) }); }
+  }
+  if (p.at) out.push({ h: p.at, set: (q, v) => (q.at = v) });
+  return out;
+}
+function dragOverlay(svgEl, items) {
+  svgEl.querySelector("#dragov")?.remove();
+  if (!items) return;
+  const g = document.createElementNS("http://www.w3.org/2000/svg", "g"); g.id = "dragov"; g.setAttribute("pointer-events", "none");
+  g.innerHTML = items; svgEl.append(g);
+}
+function startBoardDrag(e, t) {
+  const b = curBoard(); if (!b) return false;
+  const hc = holeCenters(), pitch = pitchPx(hc);
+  const grab = nearestHole(hc, e.clientX, e.clientY, pitch * 0.75);
+  const portEl = t.closest(".port[data-port]");
+  if (portEl) {
+    const name = portEl.dataset.port.slice(portEl.dataset.port.indexOf(".") + 1), port = b.ports.find((x) => x.name === name);
+    if (!port || !hc[port.hole]) return false;
+    drag = { kind: "bport", name, hc, pitch, from: port.hole, g: portEl, start: { x: e.clientX, y: e.clientY }, moved: false };
+    return true;
+  }
+  const partEl = t.closest(".part"); if (!partEl) return false;
+  const p = b.parts.find((x) => x.id === partEl.dataset.p); if (!p) return false;
+  const anchors = partAnchors(p).filter((a) => hc[a.h]);
+  if (!anchors.length) return false;
+  let leg = -1;
+  if (FLEX_KINDS.includes(p.kind) && Array.isArray(p.pins)) {
+    p.pins.forEach((h, i) => { const c = hc[h]; if (c && Math.hypot(c.x - e.clientX, c.y - e.clientY) < pitch * 0.45) leg = i; });
+  }
+  drag = { kind: "bpart", id: p.id, leg, hc, pitch, anchors, grab, g: partEl, start: { x: e.clientX, y: e.clientY }, moved: false, target: null };
+  return true;
+}
+function moveBoardDrag(e) {
+  const d = drag, svgEl = $("#canvas svg");
+  if (Math.abs(e.clientX - d.start.x) + Math.abs(e.clientY - d.start.y) > 3) d.moved = true;
+  if (!d.moved) return;
+  const toSvg = (c) => svgPoint({ clientX: c.x, clientY: c.y });
+  if (d.kind === "bport" || d.leg >= 0) {
+    const h = nearestHole(d.hc, e.clientX, e.clientY, d.pitch * 0.75);
+    d.target = h;
+    if (!h) return dragOverlay(svgEl, "");
+    const c = toSvg(d.hc[h]);
+    let lines = "";
+    if (d.kind === "bpart") {
+      const p = curBoard().parts.find((x) => x.id === d.id);
+      p.pins.forEach((o, i) => { if (i !== d.leg && d.hc[o]) { const a = toSvg(d.hc[o]); lines += `<line x1="${a.x}" y1="${a.y}" x2="${c.x}" y2="${c.y}" stroke="#e63946" stroke-width="3" stroke-dasharray="5 3"/>`; } });
+    }
+    return dragOverlay(svgEl, lines + `<circle cx="${c.x}" cy="${c.y}" r="6" fill="none" stroke="#e63946" stroke-width="2.5"/>`);
+  }
+  // деталь целиком: мышь сдвинулась на (dx, dy) — каждый якорь прилипает к ближайшему отверстию
+  const dx = e.clientX - d.start.x, dy = e.clientY - d.start.y;
+  const moved = d.anchors.map((a) => nearestHole(d.hc, d.hc[a.h].x + dx, d.hc[a.h].y + dy, d.pitch * 0.75));
+  // все якоря должны сдвинуться одинаково (иначе деталь «порвётся» о центральную канавку)
+  const ok = moved.every(Boolean) && moved.every((h, i) => {
+    const ex = d.hc[h].x - d.hc[d.anchors[i].h].x, ey = d.hc[h].y - d.hc[d.anchors[i].h].y;
+    const e0x = d.hc[moved[0]].x - d.hc[d.anchors[0].h].x, e0y = d.hc[moved[0]].y - d.hc[d.anchors[0].h].y;
+    return Math.abs(ex - e0x) < d.pitch * 0.3 && Math.abs(ey - e0y) < d.pitch * 0.3;
+  });
+  d.target = ok ? moved : null;
+  const a0 = toSvg(d.hc[d.anchors[0].h]), a1 = moved[0] ? toSvg(d.hc[moved[0]]) : toSvg({ x: d.hc[d.anchors[0].h].x + dx, y: d.hc[d.anchors[0].h].y + dy });
+  d.g.setAttribute("transform", `translate(${a1.x - a0.x} ${a1.y - a0.y})`);
+  d.g.style.opacity = d.target ? "" : "0.35";
+}
+function endBoardDrag(d) {
+  dragOverlay($("#canvas svg"), null);
+  d.g.removeAttribute("transform"); d.g.style.opacity = "";
+  if (!d.moved || !d.target) return;
+  const b = curBoard();
+  if (d.kind === "bport") {
+    if (d.target === d.from) return;
+    changeBoard(() => { const port = b.ports.find((x) => x.name === d.name); if (port) port.hole = d.target; });
+    return select({ bport: d.name });
+  }
+  if (d.leg >= 0) {
+    const p = b.parts.find((x) => x.id === d.id);
+    if (!p || p.pins[d.leg] === d.target || p.pins.some((h, i) => i !== d.leg && h === d.target)) return;
+    changeBoard(() => (p.pins[d.leg] = d.target));
+  } else {
+    if (d.target.every((h, i) => h === d.anchors[i].h)) return;
+    changeBoard(() => { const p = b.parts.find((x) => x.id === d.id); if (p) d.anchors.forEach((a, i) => a.set(p, d.target[i])); });
+  }
+  select({ part: d.id });
+}
+
 function setupCanvas() {
   const wrap = $("#canvasWrap");
   wrap.addEventListener("wheel", (e) => {
@@ -1072,6 +1191,7 @@ function setupCanvas() {
   }, { passive: false });
   wrap.addEventListener("mousedown", (e) => {
     const t = e.target;
+    if (e.button === 0 && st.mode === "board" && tool.type === "select" && t.closest(".part,.port[data-port]") && startBoardDrag(e, t)) { e.preventDefault(); return; }
     if (e.button === 0 && st.mode === "schematic" && t.classList.contains("inst-bg") && tool.type === "select") {
       drag = { kind: "inst", id: t.dataset.i, g: t.closest(".inst"), start: svgPoint(e), dx: 0, dy: 0, moved: false }; return;
     }
@@ -1081,6 +1201,7 @@ function setupCanvas() {
   });
   window.addEventListener("mousemove", (e) => {
     if (!drag) return;
+    if (drag.kind === "bpart" || drag.kind === "bport") return moveBoardDrag(e);
     if (drag.kind === "pan") {
       view.tx = drag.tx + e.clientX - drag.x; view.ty = drag.ty + e.clientY - drag.y;
       if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3) drag.moved = true;
@@ -1094,6 +1215,7 @@ function setupCanvas() {
   window.addEventListener("mouseup", () => {
     if (!drag) return;
     const d = drag; drag = null;
+    if (d.kind === "bpart" || d.kind === "bport") { suppressClick = d.moved; setTimeout(() => (suppressClick = false), 80); return endBoardDrag(d); }
     if (d.kind === "inst") {
       const i = inst(d.id);
       if (d.moved && i) { const sn = (v) => Math.round(v / 9) * 9; changeSch(() => (i.position = [sn(i.position[0] + d.dx), sn(i.position[1] + d.dy)])); }
@@ -1101,6 +1223,7 @@ function setupCanvas() {
     } else if (!d.moved && tool.type === "select") { select({}); highlight(); }
   });
   wrap.addEventListener("click", (e) => {
+    if (suppressClick) { suppressClick = false; return; }
     const t = e.target;
     const hole = t.closest(".hole");
     if (hole) {
@@ -1173,9 +1296,13 @@ async function init() {
   $("#statusReport").onclick = () => { const b = $("#reportBox"); b.hidden = !b.hidden; };
   window.addEventListener("beforeunload", (e) => { if (st.dirty.size) { e.preventDefault(); e.returnValue = ""; } });
   window.addEventListener("keydown", (e) => {
-    const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
-    const k = e.key.toLowerCase();
+    const ae = document.activeElement;
+    let typing = ["INPUT", "TEXTAREA", "SELECT"].includes(ae?.tagName);
+    // буквы — по физической клавише (e.code), чтобы Ctrl+Z, R, V работали и в русской раскладке
+    const k = /^Key[A-Z]$/.test(e.code || "") ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); saveAll(); return; }
+    // Ctrl+Z в поле, которое ещё не правили, — отмена в редакторе, а не в поле
+    if (typing && (e.ctrlKey || e.metaKey) && (k === "z" || k === "y") && (ae.tagName === "SELECT" || ae.type === "checkbox" || ae.type === "color" || ae.value === ae.defaultValue)) { ae.blur(); typing = false; }
     if (typing) return;
     if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === "y") { e.preventDefault(); redo(); return; }

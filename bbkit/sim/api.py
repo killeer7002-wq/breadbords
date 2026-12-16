@@ -11,7 +11,7 @@ import os
 import secrets
 import threading
 
-_state = {"run": None, "stand": None, "term": None, "ws": None, "mirror": None}
+_state = {"run": None, "stand": None, "terms": {}, "tid": 0, "ws": None, "wss": {}}
 TOKEN = secrets.token_hex(16)   # терминал выполняет команды: только со страницы этого сервера
 _lock = threading.RLock()
 MAX_STEPS = 200_000          # столько шагов записываем без прореживания
@@ -58,51 +58,98 @@ def _term_get(handler, path, q):
         marks = [m for m in ("pyproject.toml", "setup.py", "requirements.txt", "platformio.ini", "Makefile", ".git")
                  if (d / m).exists()]
         return {"path": str(d), "parent": str(d.parent) if d.parent != d else None, "dirs": dirs[:500], "marks": marks}
+    if path == "/api/sim/term/list":
+        return {"terms": [_term_info(t) for t in _state["terms"].values()]}
     if path == "/api/sim/term/read":
-        t = _state["term"]
+        t = _state["terms"].get(int(q.get("id") or 0))
         if not t:
             return {"running": False}
         return {"running": True, **t.read(int(q.get("pos") or 0))}
     raise ValueError("нет такого адреса терминала")
 
 
+def _term_info(t) -> dict:
+    return {"id": t.id, "kind": "real" if t.real else "sim", "alive": t.proc.poll() is None, "cwd": t.cwd,
+            "port": t.port, "project": str(t.ws.src) if t.ws is not None else None}
+
+
+def _workspace(cwd: str):
+    """Среда проекта (одна на папку): при каждом новом терминале подтягивает изменения из проекта."""
+    from pathlib import Path
+    from .workspace import Workspace, MirrorDaemon
+    key = str(Path(cwd).expanduser().resolve())
+    if key not in _state["wss"]:
+        ws = Workspace(cwd)
+        _state["wss"][key] = (ws, MirrorDaemon(ws))
+    ws = _state["wss"][key][0]
+    _state["ws"] = ws
+    return ws
+
+
+def _watch_real(t):
+    """Терминал настоящей установки: раз в 3 с замечать новое в папке проекта и показывать в среде (ИМЯ@real)."""
+    import time
+    ws = t.ws
+    before = ws.snapshot()
+    while t.proc.poll() is None and not getattr(t, "closed", False):
+        time.sleep(3)
+        try:
+            after = ws.snapshot()
+            if after != before:
+                res = ws.adopt_real_changes(before, after)
+                if res["added_mounts"]:
+                    msg = "\r\n[среда] новые папки видны в симуляции: " + "; ".join(res["added_mounts"]) + "\r\n"
+                    with t.lock:
+                        t.buf += msg.encode()
+                before = after
+        except Exception as e:  # noqa: BLE001
+            ws._say(f"real: {type(e).__name__}: {e}")
+
+
 def _term_post(handler, path, body):
     from . import term
     _check_local(handler)
     with _lock:
-        t = _state["term"]
         if path == "/api/sim/term/start":
-            if t:
-                t.close()
-                _state["term"] = None
             cwd = (body.get("cwd") or "").strip()
             if not cwd:
                 raise ValueError("укажите папку проекта")
+            real = body.get("kind") == "real"
             port = None
-            if body.get("stand", True) and _state["stand"] is None and (body.get("schematic") or body.get("board")):
-                handle_post(handler, "/api/sim/stand/start", body)
-            if _state["stand"]:
-                port = _state["stand"].port.path
-            ws = None
-            _stop_env()
+            if not real:
+                if body.get("stand", True) and _state["stand"] is None and (body.get("schematic") or body.get("board")):
+                    handle_post(handler, "/api/sim/stand/start", body)
+                if _state["stand"]:
+                    port = _state["stand"].port.path
+            ws, note = None, ""
             if body.get("env", True):
-                from .workspace import Workspace, MirrorDaemon, _sync_text
-                ws = Workspace(cwd)
-                st = ws.sync_from_project()
-                _state["ws"], _state["mirror"] = ws, MirrorDaemon(ws)
-            _state["term"] = term.Terminal(cwd, port, ws)
-            if ws is not None:
-                with _state["term"].lock:
-                    _state["term"].buf[:0] = (_sync_text(st).replace("\n", "\r\n") + "\r\n").encode()
-            return {"running": True, **_state["term"].read(0)}
+                from .workspace import _sync_text
+                ws = _workspace(cwd)
+                if not real:
+                    note = _sync_text(ws.sync_from_project())
+                else:
+                    ws.ensure_mounts_file()
+                    ws.ensure_links()
+            _state["tid"] += 1
+            t = term.Terminal(cwd, port, ws, real=real, tid=_state["tid"])
+            _state["terms"][t.id] = t
+            if note:
+                with t.lock:
+                    t.buf[:0] = (note.replace("\n", "\r\n") + "\r\n").encode()
+            if real and ws is not None:
+                threading.Thread(target=_watch_real, args=(t,), daemon=True, name="bb-real-watch").start()
+            return {"running": True, **t.read(0)}
+        t = _state["terms"].get(int(body.get("id") or 0))
         if path == "/api/sim/term/stop":
-            _stop_env()
             if t:
+                t.closed = True
                 t.close()
-            _state["term"] = None
-            return {"running": False}
+                _state["terms"].pop(t.id, None)
+            return {"running": False, "terms": [_term_info(x) for x in _state["terms"].values()]}
         if not t:
-            raise ValueError("терминал не запущен")
+            raise ValueError("нет такого терминала (закрыт?)")
+        if path == "/api/sim/term/complete":
+            return t.complete(str(body.get("line", "")))
         if path == "/api/sim/term/write":
             t.write(str(body.get("data", "")))
             return {"ok": True}
@@ -116,9 +163,9 @@ def _term_post(handler, path, body):
 
 
 def _stop_env():
-    if _state.get("mirror"):
-        _state["mirror"].stop()
-    _state["mirror"] = None
+    for ws, daemon in _state["wss"].values():
+        daemon.stop()
+    _state["wss"].clear()
 
 
 def _ws():
@@ -256,8 +303,7 @@ def _safe(fn):
 
 def _shutdown():
     _stop_env()
-    t = _state.get("term")
-    if t:
+    for t in list(_state["terms"].values()):
         t.close()
 
 

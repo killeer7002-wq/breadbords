@@ -77,3 +77,15 @@ body.sim-open #canvas circle.hole[data-sim-v] { stroke: #0003; stroke-width: .5;
 .sim-cmp-figs { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .sim-cmp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .sim-cmp-pair img { width: 100%; background: #fff; border: 1px solid var(--border, #e1e5ec); border-radius: 4px; }
+.sim-term-tabs { gap: 4px; }
+.sim-term-tab { display: inline-flex; align-items: stretch; border: 1px solid var(--border, #c8cfda); border-radius: 6px; overflow: hidden; }
+.sim-term-tab button { border: none; border-radius: 0; background: transparent; font-size: 12px; padding: 3px 8px; }
+.sim-term-tab .sim-term-tab-x { padding: 3px 6px; color: var(--muted, #5a6475); }
+.sim-term-tab .sim-term-tab-x:hover { color: var(--danger, #b00020); }
+.sim-term-tab.on { border-color: var(--accent, #6c3483); background: var(--accent-soft, #efe7f4); }
+.sim-term-tab.real { border-color: var(--warn, #b26a00); }
+.sim-term-tab.real.on { background: color-mix(in srgb, var(--warn, #b26a00) 18%, transparent); }
+.sim-term-tab.dead .sim-term-tab-name { text-decoration: line-through; opacity: .6; }
+.sim-real { background: var(--warn, #b26a00); color: #fff; border-color: var(--warn, #b26a00); font-weight: bold; }
+.sim-real:hover { filter: brightness(1.1); background: var(--warn, #b26a00); }
+.sim-term-out.sim-term-real { box-shadow: inset 4px 0 0 var(--warn, #b26a00); background: #1d1812; }

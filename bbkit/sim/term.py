@@ -112,9 +112,15 @@ def shim_dir() -> str:
 BB_PY = Path(__file__).resolve().parents[2] / "bb.py"
 
 
-def shell_env(port: str | None, cwd: str, ws=None) -> dict:
-    """ws — среда (workspace.Workspace): тогда в PATH команды export_dir, mount_dir, real, …"""
+def shell_env(port: str | None, cwd: str, ws=None, real: bool = False) -> dict:
+    """ws — среда (workspace.Workspace): тогда в PATH команды export_dir, mount_dir, real, …
+    real — терминал настоящей установки: без подмены порта, в папке проекта."""
     env = dict(os.environ)
+    for k in ("BB_VIRTUAL_SERIAL", "BB_PORT", "BB_REAL"):
+        env.pop(k, None)
+    if real:
+        port = None
+        env["BB_REAL"] = "1"
     if port:
         env["BB_VIRTUAL_SERIAL"] = port
         env["BB_PORT"] = port
@@ -134,7 +140,10 @@ def shell_env(port: str | None, cwd: str, ws=None) -> dict:
         env["BB_SHIM_DIR"] = shim_dir()
         env["PATH"] = str(write_bin(Path(shim_dir()), sys.executable, str(BB_PY))) + os.pathsep + env.get("PATH", "")
     env["TERM"] = "dumb"
-    env["PS1"] = (r"[среда" + (" + стенд" if port else "") + r"] \W$ ") if ws is not None else r"[стенд-сим] \W$ "
+    if real:
+        env["PS1"] = r"[настоящая] \W$ "
+    else:
+        env["PS1"] = (r"[симуляция" + (" + стенд" if port else "") + r"] \W$ ") if ws is not None else r"[стенд-сим] \W$ "
     env.pop("PROMPT_COMMAND", None)
     return env
 
@@ -144,10 +153,14 @@ class Terminal:
 
     MAX = 2_000_000
 
-    def __init__(self, cwd: str, port: str | None, ws=None):
+    def __init__(self, cwd: str, port: str | None, ws=None, real: bool = False, tid: int = 0):
         import pty
-        self.ws = ws
-        cwd = str(ws.root if ws is not None else Path(cwd).expanduser().resolve())
+        self.ws, self.real, self.id = ws, real, tid
+        if real:
+            port = None
+            cwd = str(ws.src if ws is not None else Path(cwd).expanduser().resolve())
+        else:
+            cwd = str(ws.root if ws is not None else Path(cwd).expanduser().resolve())
         if not Path(cwd).is_dir():
             raise ValueError(f"нет такой папки: {cwd}")
         self.cwd = cwd
@@ -155,17 +168,23 @@ class Terminal:
         self.master, slave = pty.openpty()
         shell = os.environ.get("BB_SHELL", "/bin/bash")
         args = [shell, "--noprofile", "--norc", "--noediting", "-i"] if shell.endswith("bash") else [shell, "-i"]
-        self.proc = subprocess.Popen(args, cwd=cwd, env=shell_env(port, cwd, ws), stdin=slave, stdout=slave,
+        self.env = shell_env(port, cwd, ws, real)
+        self.proc = subprocess.Popen(args, cwd=cwd, env=self.env, stdin=slave, stdout=slave,
                                      stderr=slave, start_new_session=True, close_fds=True,
                                      preexec_fn=_take_tty)
         os.close(slave)
-        if ws is not None:
+        if real:
+            hello = (f"НАСТОЯЩАЯ УСТАНОВКА: папка проекта {cwd}, настоящие порты (без подмены).\r\n"
+                     + ("Что программы запишут в папки проекта, видно в среде симуляции как ИМЯ@real.\r\n" if ws is not None else ""))
+        elif ws is not None:
             hello = (f"Проект: {ws.src}\r\nСреда (копия, сюда пишут программы): {cwd}\r\n"
                      "Команды среды: export_dir, mount_dir, unmount_dir, mounts, real, runs, compare_runs, "
                      "env_sync; справка: env_help\r\n")
         else:
             hello = f"Папка проекта: {cwd}\r\n"
-        if port:
+        if real:
+            pass
+        elif port:
             hello += f"Виртуальная ESP32: {port} (программы на Python найдут её как /dev/ttyUSB*, путь также в $BB_PORT)\r\n"
         else:
             hello += "Без виртуального стенда.\r\n"
@@ -175,7 +194,7 @@ class Terminal:
         self.thread = threading.Thread(target=self._reader, daemon=True, name="bb-term")
         self.thread.start()
         from ..deps import project_requirements_cmd
-        cmd = project_requirements_cmd(cwd)
+        cmd = None if real else project_requirements_cmd(cwd)
         if cmd:                     # requirements.txt проекта — в окружение редактора, на виду в терминале
             self.write(cmd + "\n")
 
@@ -207,6 +226,41 @@ class Terminal:
         except ProcessLookupError:
             pass
 
+    def shell_cwd(self) -> str:
+        try:
+            return os.readlink(f"/proc/{self.proc.pid}/cwd")      # где сейчас оболочка (после cd)
+        except OSError:
+            return self.cwd
+
+    def complete(self, line: str) -> dict:
+        """Дополнение по Tab: последнее слово строки → варианты (команды, файлы, переменные), как в bash.
+        Строка редактируется в браузере, поэтому дополнение считает отдельный bash (compgen) в той же
+        папке и с тем же окружением."""
+        import shlex
+        i = max(line.rfind(c) for c in " \t|;&<>(") + 1
+        word, head = line[i:], line[:i]
+        first = not head.strip() or head.rstrip()[-1:] in "|;&("
+        if word.startswith("$"):
+            spec, arg, pre = "-v", word[1:], "$"
+        elif first and "/" not in word:
+            spec, arg, pre = "-c", word, ""
+        else:
+            spec, arg, pre = "-f", word, ""
+        cwd = self.shell_cwd()
+        try:
+            out = subprocess.run(["bash", "--noprofile", "--norc", "-c", f'compgen {spec} -- "$1" | head -500', "_", arg],
+                                 cwd=cwd, env=self.env, capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        items = sorted(set(x for x in out.splitlines() if x))
+        res = []
+        for x in items:
+            p = x if os.path.isabs(os.path.expanduser(x)) else os.path.join(cwd, x)
+            isdir = spec == "-f" and os.path.isdir(os.path.expanduser(p))
+            q = shlex.quote(x) if spec == "-f" and any(c in x for c in " '\"()&;|<>$") else x
+            res.append(pre + q + ("/" if isdir else ""))
+        return {"word": word, "start": i, "items": res[:500]}
+
     def read(self, pos: int) -> dict:
         with self.lock:
             start = max(pos - self.base, 0)
@@ -217,7 +271,8 @@ class Terminal:
             data, end = data[:-cut], end - cut
         return {"pos": end, "text": data.decode(errors="replace"), "alive": self.proc.poll() is None,
                 "cwd": self.cwd, "port": self.port, "lost": pos < self.base,
-                "project": str(self.ws.src) if self.ws is not None else None}
+                "project": str(self.ws.src) if self.ws is not None else None,
+                "id": self.id, "kind": "real" if self.real else "sim"}
 
     def close(self):
         try:

@@ -288,7 +288,7 @@ def draw_part(svg, tf, p, legs):
             hp = hole_xy(hole)
             svg.circle(tf.pt(*hp), 3.6, "#e9c46a", ' stroke="#fff" stroke-width="0.8"')
             inward = 0.42 * P if ((i < nl) == left_is_left) else -0.42 * P
-            rot_text(svg, tf, hp, inward, name, 8.5, "#fff")
+            rot_text(svg, tf, hp, inward, d.get("labels", {}).get(name, name), 8.5, "#fff")
 
 
 def draw_tag(svg, tf, p):

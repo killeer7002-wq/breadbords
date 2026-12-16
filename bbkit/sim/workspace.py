@@ -406,10 +406,10 @@ class Workspace:
                 pass
         return out
 
-    def adopt_real_changes(self, before: dict) -> dict:
+    def adopt_real_changes(self, before: dict, after: dict | None = None) -> dict:
         """После запуска на настоящей установке: что изменилось в проекте, показать в среде.
         Папки, которых ещё нет в .mounts, связываются как ИМЯ@real <- ИМЯ."""
-        after = self.snapshot()
+        after = self.snapshot() if after is None else after
         changed = sorted(r for r, s in after.items() if before.get(r) != s)
         mounts = self.mounts()
         ins = [(mt, self.proj_path(mt.proj)) for mt in mounts if mt.kind == "in"]
@@ -455,7 +455,16 @@ class Workspace:
         if not wd.is_dir():
             wd = self.src
         before = self.snapshot()
-        code = subprocess.call(cmd if len(cmd) > 1 else cmd[0], cwd=wd, env=self.real_env(), shell=len(cmd) == 1)
+        env = self.real_env()
+        shell = shutil.which("bash") or "/bin/sh"
+        if not cmd:      # без команды — оболочка на настоящей установке, до exit
+            env["PS1"] = r"[настоящая установка] \W$ "
+            args = [shell, "--norc", "-i"] if shell.endswith("bash") else [shell, "-i"]
+        else:            # через bash: работают source, cd, &&, |, переменные
+            import shlex
+            script = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+            args = [shell, "-c", script]
+        code = subprocess.call(args, cwd=wd, env=env)
         return code, self.adopt_real_changes(before)
 
     # ---------------------------------------------------------- прогоны и сравнение
@@ -584,7 +593,8 @@ COMMANDS = {
     "mount_dir": "mount_dir ПУТЬ_В_СРЕДЕ ПУТЬ_НА_КОМПЬЮТЕРЕ — зеркало: всё, что пишется в папку среды, сразу копируется туда (строка в .mounts)",
     "unmount_dir": "unmount_dir ПУТЬ_В_СРЕДЕ — убрать связь из .mounts",
     "mounts": "mounts — показать связи среды с проектом",
-    "real": "real КОМАНДА … — запустить на настоящей установке в папке проекта; изменённые там папки появятся в среде как ИМЯ@real",
+    "real": "real КОМАНДА … — запустить на настоящей установке в папке проекта (через bash: real 'source env.sh && python3 -m pbit check'); "
+            "real без команды — оболочка там до exit. Изменённые папки появятся в среде как ИМЯ@real",
     "compare_runs": "compare_runs ПАПКА_А ПАПКА_Б — сравнить два прогона (числа из *.json; удобнее — вкладка «Сравнение»)",
     "runs": "runs — прогоны в среде (папки с meta.json/results.json), и симуляции, и настоящие (@real)",
     "env_sync": "env_sync — подтянуть в среду изменения из папки проекта",
@@ -674,10 +684,10 @@ def cli(name: str, args: list[str]) -> int:
                 print("графики в обоих:", ", ".join(c["figs"]), "— бок о бок на вкладке «Сравнение»")
             return 0
         if name == "real":
-            if not args:
-                print(COMMANDS[name], file=sys.stderr)
-                return 2
-            print(f"[настоящая установка] {ws.src} $ {' '.join(args)}", flush=True)
+            if args:
+                print(f"[настоящая установка] {ws.src} $ {' '.join(args)}", flush=True)
+            else:
+                print(f"[настоящая установка] оболочка в {ws.src}, настоящий порт; выход — exit", flush=True)
             code, res = ws.run_real(args, cwd)
             print(_real_text(res))
             return code

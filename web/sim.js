@@ -593,10 +593,11 @@
   }
 
   // ------------------------------------------------------------------ вкладка «Терминал»
-  // Папка проекта открывается в оболочке на компьютере, где запущен редактор; виртуальная ESP32
-  // видна в ней как USB-порт (bbkit/sim/term.py). Вывод забираем опросом, отображаем как простой терминал.
+  // Несколько терминалов, как в VS Code: «симуляция» (копия проекта в среде, виртуальная ESP32 видна как
+  // USB-порт, bbkit/sim/term.py) и «настоящая установка» (папка проекта, настоящие порты). Вывод каждого
+  // копится на сервере; браузер опрашивает только открытый.
   const T = {
-    token: null, pos: 0, lines: [""], col: 0, alive: false, running: false, timer: null, cwd: "", port: null,
+    token: null, terms: [], cur: null, loaded: false, timer: null, inflight: false, again: false,
     recent: JSON.parse(localStorage.getItem("sim.term.recent") || "[]"),
     hist: JSON.parse(localStorage.getItem("sim.term.hist") || "[]"), hi: -1,
     withStand: localStorage.getItem("sim.term.stand") !== "0", browse: null, error: "",
@@ -611,34 +612,50 @@
     if (!r.ok) { if (/ключ/.test(data.error || "")) T.token = null; throw new Error(data.error || r.statusText); }
     return data;
   }
+  const curTerm = () => T.terms.find((x) => x.id === T.cur) || null;
+  const newTermState = (r) => ({ id: r.id, kind: r.kind || "sim", lines: [""], col: 0, pos: 0, alive: r.alive !== false,
+    cwd: r.cwd, port: r.port, project: r.project });
   function stopTermPoll() { clearTimeout(T.timer); T.timer = null; }
-  function feed(text) {        // упрощённый терминал: \r, \b, \n; escape-последовательности выбрасываем
+  function feed(text, t = curTerm()) {   // упрощённый терминал: \r, \b, \n; escape-последовательности выбрасываем
+    if (!t) return;
     text = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b[()][0-9A-B]|\x1b[=>78]/g, "");
     for (const ch of text) {
-      if (ch === "\n") { T.lines.push(""); T.col = 0; }
-      else if (ch === "\r") T.col = 0;
-      else if (ch === "\b") T.col = Math.max(0, T.col - 1);
+      if (ch === "\n") { t.lines.push(""); t.col = 0; }
+      else if (ch === "\r") t.col = 0;
+      else if (ch === "\b") t.col = Math.max(0, t.col - 1);
       else if (ch === "\x07" || ch < " " && ch !== "\t") continue;
       else {
-        const L = T.lines[T.lines.length - 1];
-        T.lines[T.lines.length - 1] = L.slice(0, T.col).padEnd(T.col, " ") + ch + L.slice(T.col + 1);
-        T.col++;
+        const L = t.lines[t.lines.length - 1];
+        t.lines[t.lines.length - 1] = L.slice(0, t.col).padEnd(t.col, " ") + ch + L.slice(t.col + 1);
+        t.col++;
       }
     }
-    if (T.lines.length > 5000) T.lines.splice(0, T.lines.length - 5000);
+    if (t.lines.length > 5000) t.lines.splice(0, t.lines.length - 5000);
+  }
+  async function loadTerms() {    // после перезагрузки страницы — вернуть открытые терминалы
+    try {
+      const r = await tapi("/api/sim/term/list");
+      const known = new Map(T.terms.map((x) => [x.id, x]));
+      T.terms = r.terms.map((x) => Object.assign(known.get(x.id) || newTermState(x), { alive: x.alive, cwd: x.cwd, port: x.port, project: x.project }));
+      if (!curTerm()) T.cur = T.terms.length ? T.terms[T.terms.length - 1].id : null;
+      T.loaded = true;
+    } catch (e) { T.error = e.message; }
   }
   async function pollTerm() {
     stopTermPoll();
     if (T.inflight) { T.again = true; return; }   // один запрос за раз: иначе один кусок вывода придёт дважды
+    const t = curTerm();
+    if (!t) return;
     T.inflight = true;
     try {
-      const r = await tapi("/api/sim/term/read?pos=" + T.pos);
-      T.running = !!r.running; T.error = "";
-      if (r.running && r.pos >= T.pos) {
-        if (r.lost) feed("\n[… начало вывода отброшено …]\n");
-        if (r.text) feed(r.text);
-        T.pos = r.pos; T.alive = r.alive; T.cwd = r.cwd; T.port = r.port; T.project = r.project;
-        if (r.text || !r.alive) drawTerm();
+      const r = await tapi(`/api/sim/term/read?id=${t.id}&pos=${t.pos}`);
+      T.error = "";
+      if (!r.running) { t.alive = false; t.gone = true; }
+      else if (r.pos >= t.pos) {
+        if (r.lost) feed("\n[… начало вывода отброшено …]\n", t);
+        if (r.text) feed(r.text, t);
+        t.pos = r.pos; t.alive = r.alive; t.cwd = r.cwd; t.port = r.port; t.project = r.project;
+        if ((r.text || !r.alive) && t === curTerm()) drawTerm();
       }
     } catch (e) { T.error = e.message; }
     T.inflight = false;
@@ -646,42 +663,90 @@
     if (S.open && S.tab === "term") {
       if (!$(".sim-term", body)) return;
       updateTermBar();
-      if (T.running && T.alive) T.timer = setTimeout(pollTerm, 300);
+      if (curTerm()?.alive) T.timer = setTimeout(pollTerm, 300);
     }
   }
   function drawTerm() {
     const out = $(".sim-term-out", body); if (!out) return;
+    const t = curTerm();
     const stick = out.scrollTop + out.clientHeight >= out.scrollHeight - 30;
-    out.textContent = T.lines.join("\n");
-    if (stick) out.scrollTop = out.scrollHeight;
+    out.textContent = t ? t.lines.join("\n") : "Нет открытых терминалов. Выберите папку проекта и нажмите «＋ Симуляция» или «＋ Настоящая установка».";
+    out.classList.toggle("sim-term-real", t?.kind === "real");
+    if (stick || t?.justOpened) { out.scrollTop = out.scrollHeight; if (t) t.justOpened = false; }
   }
   function updateTermBar() {
     const st = $(".sim-term-state", body); if (!st) return;
+    const t = curTerm();
     st.className = "sim-term-state" + (T.error ? " sim-err" : "");
-    st.textContent = T.error || (T.running ? (T.alive ? (T.project ? `среда ${T.cwd} (копия ${T.project})` : `оболочка в ${T.cwd}`) +
-      (T.port ? ` · ESP32 на ${T.port}` : " · без стенда") : "оболочка завершилась") : "не запущен");
-    $(".sim-term-in", body).disabled = !(T.running && T.alive);
+    st.textContent = T.error || (!t ? "" : !t.alive ? "оболочка завершилась" :
+      t.kind === "real" ? `настоящая установка: ${t.cwd}, настоящие порты` :
+      (t.project ? `симуляция в среде ${t.cwd} (копия ${t.project})` : `симуляция в ${t.cwd}`) + (t.port ? ` · ESP32 на ${t.port}` : " · без стенда"));
+    const inp = $(".sim-term-in", body); if (inp) inp.disabled = !t?.alive;
+    for (const b of body.querySelectorAll(".sim-term-tab")) {
+      const x = T.terms.find((y) => y.id === +b.dataset.id);
+      b.classList.toggle("dead", !x?.alive);
+    }
   }
   function rememberDir(d) {
     T.recent = [d, ...T.recent.filter((x) => x !== d)].slice(0, 10);
     localStorage.setItem("sim.term.recent", JSON.stringify(T.recent));
   }
-  async function startTerm() {
+  async function startTerm(kind) {
     const cwd = $(".sim-term-dir", body).value.trim();
     if (!cwd) { T.error = "укажите папку проекта"; updateTermBar(); return; }
     try {
-      const req = T.withStand ? Object.assign({ cwd, stand: true, env: T.useEnv }, requestBody()) : { cwd, stand: false, env: T.useEnv };
+      const base = { cwd, kind, env: T.useEnv };
+      const req = kind === "sim" && T.withStand ? Object.assign(base, { stand: true }, requestBody()) : Object.assign(base, { stand: false });
       const r = await tapi("/api/sim/term/start", req);
-      rememberDir(r.project || r.cwd);
-      T.lines = [""]; T.col = 0; T.pos = 0; T.running = true; T.alive = true; T.cwd = r.cwd; T.project = r.project;
-      T.env = null; if (r.project) loadEnv();
+      rememberDir(r.project || cwd);
+      const t = newTermState(r); t.justOpened = true;
+      T.terms.push(t); T.cur = t.id;
+      if (r.project && r.project !== T.project) { T.project = r.project; T.env = null; }
       T.error = ""; renderTerm();
       $(".sim-term-in", body)?.focus();
     } catch (e) { T.error = e.message; updateTermBar(); }
   }
-  async function stopTerm() { try { await tapi("/api/sim/term/stop", {}); } catch (e) { T.error = e.message; } T.running = false; renderTerm(); }
-  async function sendTerm(data) { try { await tapi("/api/sim/term/write", { data }); } catch (e) { T.error = e.message; updateTermBar(); } setTimeout(pollTerm, 60); }
-  async function interrupt() { try { await tapi("/api/sim/term/signal", { name: "int" }); } catch (e) { T.error = e.message; } setTimeout(pollTerm, 60); }
+  async function closeTerm(id) {
+    try { await tapi("/api/sim/term/stop", { id }); } catch (e) { T.error = e.message; }
+    const i = T.terms.findIndex((x) => x.id === id);
+    if (i >= 0) T.terms.splice(i, 1);
+    if (T.cur === id) T.cur = T.terms.length ? T.terms[Math.min(i, T.terms.length - 1)].id : null;
+    renderTerm();
+  }
+  function switchTerm(id) { T.cur = id; const t = curTerm(); if (t) t.justOpened = true; renderTerm(); $(".sim-term-in", body)?.focus(); }
+  async function sendTerm(data) {
+    const t = curTerm(); if (!t) return;
+    try { await tapi("/api/sim/term/write", { id: t.id, data }); } catch (e) { T.error = e.message; updateTermBar(); }
+    setTimeout(pollTerm, 60);
+  }
+  async function complete(inp) {   // Tab: дополнение команд, файлов и $переменных, как в bash
+    const t = curTerm(); if (!t) return;
+    const caret = inp.selectionStart ?? inp.value.length;
+    const line = inp.value.slice(0, caret), rest = inp.value.slice(caret);
+    let r;
+    try { r = await tapi("/api/sim/term/complete", { id: t.id, line }); } catch (e) { T.error = e.message; updateTermBar(); return; }
+    const items = r.items || [];
+    if (!items.length) return;
+    let ins = items[0];
+    if (items.length > 1) {
+      ins = items.reduce((a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return a.slice(0, i); });
+      if (ins.length <= r.word.length) {      // дальше дописать нечего — показать варианты, как bash на второй Tab
+        const shown = items.slice(0, 120);
+        feed("\n" + shown.join("  ") + (items.length > shown.length ? `  … ещё ${items.length - shown.length}` : "") + "\n", t);
+        drawTerm();
+        const out = $(".sim-term-out", body); if (out) out.scrollTop = out.scrollHeight;
+        return;
+      }
+    } else if (!ins.endsWith("/")) ins += " ";
+    const head = line.slice(0, r.start) + ins;
+    inp.value = head + rest;
+    inp.setSelectionRange(head.length, head.length);
+  }
+  async function interrupt() {
+    const t = curTerm(); if (!t) return;
+    try { await tapi("/api/sim/term/signal", { id: t.id, name: "int" }); } catch (e) { T.error = e.message; }
+    setTimeout(pollTerm, 60);
+  }
   async function browse(path) {
     try { T.browse = await tapi("/api/sim/term/ls?path=" + encodeURIComponent(path || "~")); T.error = ""; } catch (e) { T.error = e.message; }
     renderBrowse();
@@ -702,42 +767,56 @@
         b.parent ? h("button", { onclick: () => browse(b.parent) }, "↑ ..") : null,
         ...b.dirs.map((d) => h("button", { onclick: () => browse(b.path.replace(/\/$/, "") + "/" + d) }, "📁 " + d))));
   }
-  function renderTerm() {
-    const dir = h("input", { class: "sim-term-dir", list: "sim-term-recent", placeholder: "папка проекта, например ~/p-bit", value: T.project || T.cwd || T.recent[0] || "" });
-    dir.addEventListener("keydown", (e) => { if (e.key === "Enter") startTerm(); });
+  async function renderTerm() {
+    if (!T.loaded) { body.replaceChildren(h("p", { class: "sim-hint" }, "загрузка…")); await loadTerms(); if (S.tab !== "term") return; }
+    const t = curTerm();
+    if (t?.project) T.project = t.project;
+    const dir = h("input", { class: "sim-term-dir", list: "sim-term-recent", placeholder: "папка проекта, например ~/p-bit", value: T.project || t?.cwd || T.recent[0] || "" });
+    dir.addEventListener("keydown", (e) => { if (e.key === "Enter") startTerm("sim"); });
     const useEnv = h("input", { type: "checkbox", checked: T.useEnv });
     useEnv.addEventListener("change", () => { T.useEnv = useEnv.checked; localStorage.setItem("sim.term.env", T.useEnv ? "1" : "0"); });
     const stand = h("input", { type: "checkbox", checked: T.withStand });
     stand.addEventListener("change", () => { T.withStand = stand.checked; localStorage.setItem("sim.term.stand", T.withStand ? "1" : "0"); });
-    const inp = h("input", { class: "sim-term-in", placeholder: "команда, Enter — выполнить; ↑↓ — история; Ctrl+C — прервать", spellcheck: "false", autocomplete: "off" });
+    const inp = h("input", { class: "sim-term-in", placeholder: "команда, Enter — выполнить; Tab — дополнить; ↑↓ — история; Ctrl+C — прервать", spellcheck: "false", autocomplete: "off" });
     inp.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         const v = inp.value; inp.value = ""; T.hi = -1;
         if (v.trim() && T.hist[0] !== v) { T.hist.unshift(v); T.hist.length = Math.min(T.hist.length, 200); localStorage.setItem("sim.term.hist", JSON.stringify(T.hist)); }
         sendTerm(v + "\n"); e.preventDefault();
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        if (!e.shiftKey) complete(inp);
       } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
         T.hi = Math.max(-1, Math.min(T.hist.length - 1, T.hi + (e.key === "ArrowUp" ? 1 : -1)));
         inp.value = T.hi < 0 ? "" : T.hist[T.hi]; e.preventDefault();
       } else if (e.ctrlKey && (e.key === "c" || e.key === "C") && inp.selectionStart === inp.selectionEnd) { interrupt(); e.preventDefault(); }
       else if (e.ctrlKey && (e.key === "d" || e.key === "D") && !inp.value) { sendTerm("\x04"); e.preventDefault(); }
-      else if (e.ctrlKey && (e.key === "l" || e.key === "L")) { T.lines = [""]; T.col = 0; drawTerm(); e.preventDefault(); }
+      else if (e.ctrlKey && (e.key === "l" || e.key === "L")) { const c = curTerm(); if (c) { c.lines = [""]; c.col = 0; } drawTerm(); e.preventDefault(); }
     });
     const out = h("pre", { class: "sim-term-out", tabindex: "0" });
     out.addEventListener("click", () => { if (!getSelection().toString()) inp.focus(); });
+    let nSim = 0, nReal = 0;
+    const tabs = T.terms.map((x) => {
+      const label = x.kind === "real" ? `⚙ настоящая ${++nReal}` : `◇ симуляция ${++nSim}`;
+      return h("span", { class: "sim-term-tab" + (x.id === T.cur ? " on" : "") + (x.kind === "real" ? " real" : ""), "data-id": x.id },
+        h("button", { class: "sim-term-tab-name", title: x.cwd, onclick: () => switchTerm(x.id) }, label),
+        h("button", { class: "sim-term-tab-x", title: "Закрыть терминал", onclick: () => closeTerm(x.id) }, "×"));
+    });
     body.replaceChildren(h("div", { class: "sim-term" },
       h("div", { class: "sim-bar" },
         h("span", { class: "sim-field" }, "Папка проекта"), dir,
         h("datalist", { id: "sim-term-recent" }, ...T.recent.map((d) => h("option", { value: d }))),
         h("button", { title: "Выбрать папку на этом компьютере", onclick: () => browse(dir.value.trim() || "~") }, "📁 Обзор…"),
-        h("label", { class: "sim-field", title: "Работать в копии проекта: всё, что запишут программы, останется в среде, а не в папке проекта. Связи с проектом — в его файле .mounts" }, useEnv, "в среде (копии)"),
-        h("label", { class: "sim-field", title: "Запустить виртуальную ESP32 по открытой схеме; программы в терминале увидят её как USB-порт" }, stand, "со стендом по этой схеме"),
-        h("button", { class: "sim-run", onclick: startTerm }, T.running ? "↻ Перезапустить" : "▶ Открыть терминал"),
-        T.running ? h("button", { onclick: interrupt, title: "Прервать программу (Ctrl+C)" }, "Ctrl+C") : null,
-        T.running ? h("button", { class: "danger", onclick: stopTerm }, "■ Закрыть") : null),
-      h("div", { class: "sim-term-browse", hidden: true }),
-      h("div", { class: "sim-bar sim-hint" }, h("span", { class: "sim-term-state" }),
+        h("label", { class: "sim-field", title: "Симуляция работает в копии проекта: всё, что запишут программы, останется в среде, а не в папке проекта. Связи с проектом — в его файле .mounts" }, useEnv, "в среде (копии)"),
+        h("label", { class: "sim-field", title: "Запустить виртуальную ESP32 по открытой схеме; программы в терминале симуляции увидят её как USB-порт" }, stand, "со стендом по этой схеме")),
+      h("div", { class: "sim-bar sim-term-tabs" }, ...tabs,
+        h("button", { class: "sim-run", title: "Новый терминал симуляции: копия проекта и виртуальная ESP32", onclick: () => startTerm("sim") }, "＋ Симуляция"),
+        h("button", { class: "sim-real", title: "Новый терминал настоящей установки: папка проекта и настоящие порты", onclick: () => startTerm("real") }, "＋ Настоящая установка"),
         h("span", { class: "sim-spacer" }),
-        T.project ? h("button", { onclick: () => { T.envOpen = !T.envOpen; renderEnv(); } }, "⇄ Связи с проектом…") : null),
+        t ? h("button", { onclick: interrupt, title: "Прервать программу (Ctrl+C)" }, "Ctrl+C") : null,
+        T.project && T.useEnv ? h("button", { onclick: () => { T.envOpen = !T.envOpen; renderEnv(); } }, "⇄ Связи с проектом…") : null),
+      h("div", { class: "sim-term-browse", hidden: true }),
+      h("div", { class: "sim-bar sim-hint" }, h("span", { class: "sim-term-state" })),
       h("div", { class: "sim-env", hidden: true }),
       out, inp));
     renderBrowse(); renderEnv(); drawTerm(); updateTermBar();
@@ -756,7 +835,7 @@
   }
   function renderEnv() {
     const box = $(".sim-env", body); if (!box) return;
-    box.hidden = !(T.envOpen && T.project);
+    box.hidden = !(T.envOpen && T.project && T.useEnv);
     if (box.hidden) return;
     if (!T.env) { box.replaceChildren(h("p", { class: "sim-hint" }, T.envMsg || "загрузка…")); loadEnv(); return; }
     const e = T.env;

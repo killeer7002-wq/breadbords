@@ -27,7 +27,7 @@ INSTRUCTIONS = (
 
 def build(projects_dir: Path, bb_home: Path) -> Server:
     bb_home = T.load_bbkit(bb_home)
-    store = T.Store(projects_dir)
+    store = T.Store(projects_dir, bb_home / "examples")
     srv = Server("pbit-breadboard", __version__, INSTRUCTIONS)
     T.register(srv, store, bb_home)
     return srv

@@ -24,6 +24,7 @@ DEFAULT_BB_HOME = HERE.parent                           # tools/breadboard
 M = None  # bbkit.model
 R = None  # bbkit.render
 
+EX = "@examples/"   # примеры из репозитория (tools/breadboard/examples), только для чтения
 BOARD_SUFFIX = ".board.json"
 SCHEM_SUFFIX = ".schematic.json"
 
@@ -50,16 +51,26 @@ def load_bbkit(bb_home: Path) -> Path:
 class Store:
     """Файлы внутри папки проектов. Пишет атомарно и помнит прошлые версии для undo."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, examples: Path | None = None):
         self.root = root.expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self.examples = examples.resolve() if examples and examples.is_dir() else None
         self.history: dict[Path, list[str | None]] = {}
 
-    def _inside(self, p: Path, rel: str) -> Path:
+    def _inside(self, p: Path, rel: str, root: Path | None = None) -> Path:
+        root = root or self.root
         p = p.resolve()
-        if p != self.root and self.root not in p.parents:
-            raise ToolError(f"путь вне папки проектов {self.root}: {rel}")
+        if p != root and root not in p.parents:
+            raise ToolError(f"путь вне папки {'примеров' if root != self.root else 'проектов ' + str(self.root)}: {rel}")
         return p
+
+    def is_example(self, p: Path) -> bool:
+        return bool(self.examples) and (p == self.examples or self.examples in p.parents)
+
+    def _check_writable(self, p: Path) -> None:
+        if self.is_example(p):
+            raise ToolError(f"{self.rel(p)} — пример из репозитория, он только для чтения. "
+                            "Скопируйте его в проекты: bb_copy_example.")
 
     def resolve(self, rel: str, suffix: str = "") -> Path:
         """Путь нового или любого файла. suffix дописывается, если имя без .json."""
@@ -68,6 +79,10 @@ class Store:
             raise ToolError("не задан путь к файлу (path)")
         if suffix and not rel.endswith(".json") and not rel.endswith(suffix):
             rel += suffix
+        if rel.startswith(EX):
+            if not self.examples:
+                raise ToolError("папки примеров (tools/breadboard/examples) нет")
+            return self._inside(self.examples / rel[len(EX):], rel, self.examples)
         p = Path(rel).expanduser()
         return self._inside(p if p.is_absolute() else self.root / p, rel)
 
@@ -77,10 +92,12 @@ class Store:
         for cand in (base, Path(str(base) + ".json"), Path(str(base) + BOARD_SUFFIX),
                      Path(str(base) + SCHEM_SUFFIX)):
             if cand.is_file():
-                return self._inside(cand, rel)
-        raise ToolError(f"нет файла «{rel}». Есть: {', '.join(self.list_files()) or '—'}")
+                return cand
+        raise ToolError(f"нет файла «{rel}». Есть: {', '.join(self.list_files() + self.list_examples()) or '—'}")
 
     def rel(self, p: Path) -> str:
+        if self.is_example(p):
+            return EX + p.relative_to(self.examples).as_posix()
         try:
             return str(p.relative_to(self.root))
         except ValueError:
@@ -119,6 +136,7 @@ class Store:
         return data, boards, errs
 
     def write(self, p: Path, data: dict) -> None:
+        self._check_writable(p)
         old = p.read_text(encoding="utf-8") if p.exists() else None
         hist = self.history.setdefault(p, [])
         hist.append(old)
@@ -126,6 +144,7 @@ class Store:
         self.write_text(p, dump(data))
 
     def write_text(self, p: Path, text: str) -> None:
+        self._check_writable(p)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(p.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
@@ -155,6 +174,11 @@ class Store:
             if p.is_file() and not any(x.startswith(".") for x in parts):
                 out.append(str(p.relative_to(self.root)))
         return out
+
+    def list_examples(self) -> list[str]:
+        if not self.examples:
+            return []
+        return [EX + p.relative_to(self.examples).as_posix() for p in sorted(self.examples.rglob("*.json")) if p.is_file()]
 
     def schematics_using(self, board_path: Path):
         """[(путь схемы, схема, [id экземпляров этой макетки])] по всей папке проектов."""
@@ -586,7 +610,7 @@ pbit1.board.json); правка макетки меняет все экземп�
 все множественные связи оригинала.
 
 ПОРЯДОК РАБОТЫ
-1. bb_list_files, bb_get — что есть; bb_board_map — карта занятых отверстий и цепей по рядам.
+1. bb_list_files, bb_get — что есть (примеры @examples/… только читаются; bb_copy_example копирует их в проекты); bb_board_map — карта занятых отверстий и цепей по рядам.
 2. Макетка: bb_create_board → bb_add_parts (пачкой) → bb_set_port → (по желанию) bb_set_block —
    как она выглядит блоком на схеме.
 3. Схема: bb_create_schematic → bb_add_instance → bb_connect (питание и землю — одной
@@ -653,6 +677,7 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             before = M.Report()
         else:
             p, kind, data = store.load(need(args, path_key), want)
+            store._check_writable(p)
             before = report_of(p, kind, data)
         done = fn(data, p)
         try:
@@ -707,8 +732,8 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
               obj({}), read_only=True)
     def _list(a):
         out = []
-        for rel in store.list_files():
-            p = store.root / rel
+        for rel in store.list_files() + store.list_examples():
+            p = store.resolve(rel)
             try:
                 kind, d = store.read(p)
             except ToolError as e:
@@ -725,7 +750,8 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
                                           for i in d["instances"]],
                             "instances_variants": {i["id"]: i["variant"] for i in d["instances"] if i.get("variant")},
                             "links": [link_text(l) for l in d["links"]]})
-        return {"dir": str(store.root), "files": out}
+        return {"dir": str(store.root), "files": out,
+                "note": "файлы с @examples/ — примеры из репозитория, только для чтения (bb_copy_example копирует)"}
 
     @srv.tool("bb_get", "Содержимое файла макетки или схемы (JSON после нормализации) и результат проверки. "
               "Для схемы ещё и сводка выходов каждого экземпляра.",
@@ -826,7 +852,7 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
         else:
             svg = R.render_schematic(s, boards)
             default = f"{stem}_schematic.svg"
-        out = store.resolve(a.get("output") or store.rel(p.parent / default), ".svg")
+        out = store.resolve(a.get("output") or (default if store.is_example(p) else store.rel(p.parent / default)), ".svg")
         store.write_text(out, svg)
         text = f"SVG записан: {out} ({len(svg) // 1024} КБ)"
         if not a.get("preview"):
@@ -839,6 +865,30 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
                                   "data": base64.b64encode(png).decode("ascii")}]}
 
     # ---------------------------------------------------------------- общие правки
+    @srv.tool("bb_copy_example", "Копирует пример из репозитория (@examples/…) в папку проектов, ничего не "
+              "перезаписывая: схема — в свою папку вместе с макетками, макетка — в <to_dir>/boards/. "
+              "Возвращает путь копии, её дальше можно править.",
+              obj({"path": {"type": "string", "description": "пример, например @examples/two_pbits.schematic.json"},
+                   "to_dir": {"type": "string", "description": "для макетки: папка схемы, куда её добавляют (по умолчанию корень)"}},
+                  ["path"]))
+    def _copy_example(a):
+        rel = str(need(a, "path"))
+        if not rel.startswith(EX):
+            rel = EX + rel
+        store.existing(rel)  # понятная ошибка, если такого примера нет
+        try:
+            srv_mod = importlib.import_module("bbkit.server")
+            state = srv_mod.State(store.root)
+            if not hasattr(srv_mod, "copy_example"):
+                raise AttributeError
+        except (ImportError, AttributeError) as e:
+            raise ToolError("в этой версии bbkit нет copy_example") from e
+        try:
+            res = srv_mod.copy_example(state, store.rel(store.existing(rel)), a.get("to_dir") or "")
+        except (ValueError, PermissionError, M.ProjectError) as e:
+            raise ToolError(str(e)) from e
+        return res
+
     @srv.tool("bb_save_file", "Записывает файл макетки или схемы целиком (для крупных правок: bb_get → поменять → "
               "сохранить). data — объект в формате pbit-board/2 или pbit-schematic/2.",
               obj({"path": P_PATH, "data": {"type": "object"}, "force": P_FORCE}, ["path", "data"]))
@@ -1098,6 +1148,9 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
 
     def board_ref(schem_path: Path, board: str) -> str:
         bp = store.existing(board)
+        if store.is_example(bp):
+            raise ToolError(f"{store.rel(bp)} — пример; сначала bb_copy_example(path=\"{store.rel(bp)}\", "
+                            "to_dir=<папка схемы>) и ставьте скопированную макетку")
         kind, _ = store.read(bp)
         if kind != "board":
             raise ToolError(f"{store.rel(bp)} — не файл макетки")

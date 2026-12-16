@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 
@@ -139,7 +140,15 @@ def cmd_shell(a) -> int:
         print("внимание:", w, file=sys.stderr)
     v = VirtualESP32(run.c, a.esp, pins_header=a.pins_header)
     port = PtyPort(v, link=a.link)
-    env = shell_env(port.path, cwd)
+    ws = daemon = None
+    if not a.no_env:
+        from .workspace import Workspace, MirrorDaemon, _sync_text
+        ws = Workspace(cwd)
+        print(_sync_text(ws.sync_from_project()))
+        daemon = MirrorDaemon(ws)
+        cwd = str(ws.root)
+        print(f"Среда (копия проекта, сюда пишут программы): {cwd}; справка по командам среды: env_help")
+    env = shell_env(port.path, cwd, ws)
     shell = os.environ.get("SHELL", "/bin/bash")
     env["TERM"] = os.environ.get("TERM", "xterm")
     print(f"Виртуальная ESP32 на {port.path} (симлинк {port.name}); папка проекта {cwd}")
@@ -148,11 +157,13 @@ def cmd_shell(a) -> int:
         if a.command:
             return subprocess.call(a.command, cwd=cwd, env=env, shell=True)
         if shell.endswith("bash"):
-            env["PS1"] = r"[стенд-сим] \W$ "
+            env["PS1"] = env.get("PS1") or r"[стенд-сим] \W$ "
             return subprocess.call([shell, "--norc", "-i"], cwd=cwd, env=env)
         return subprocess.call([shell], cwd=cwd, env=env)
     finally:
         port.close()
+        if daemon:
+            daemon.stop()
 
 
 def cmd_params(a) -> int:
@@ -198,7 +209,12 @@ def add_commands(sub):
     p.add_argument("--esp", default=None)
     p.add_argument("--sim", help="настройки симуляции JSON")
     p.add_argument("--pins-header", help="номера выводов из .h прошивки")
+    p.add_argument("--no-env", action="store_true", help="работать прямо в папке проекта, без среды-копии")
     p.set_defaults(fn=cmd_shell)
+    p = sub.add_parser("env", help="команды виртуальной среды (в её терминале: export_dir, mount_dir, real, …)")
+    p.add_argument("name")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=lambda a: __import__("bbkit.sim.workspace", fromlist=["cli"]).cli(a.name, a.args or []))
     p = sub.add_parser("sim-params", help="итоговые параметры физики деталей")
     p.add_argument("file")
     p.add_argument("--part")

@@ -98,6 +98,35 @@ def cmd_serve(a) -> int:
     return 0
 
 
+def cmd_examples(a) -> int:
+    """Список примеров или копия выбранных (или всех) в папку проектов."""
+    from .server import EXAMPLES_DIR, EX, State, copy_example
+    files = sorted(p.relative_to(EXAMPLES_DIR).as_posix() for p in EXAMPLES_DIR.rglob("*.json"))
+    if not a.copy:
+        print(f"Примеры ({EXAMPLES_DIR}):")
+        for f in files:
+            print("  " + f)
+        print("Скопировать в свои проекты: bb.py examples --copy all  (или имя файла)")
+        return 0
+    d = Path(a.dir).expanduser()
+    d.mkdir(parents=True, exist_ok=True)
+    st = State(d)
+    want = []
+    for f in a.copy:
+        f = f[len(EX):] if f.startswith(EX) else f
+        if f == "all":
+            want += [x for x in files if x.endswith(".schematic.json")]
+        elif f in files:
+            want.append(f)
+        else:
+            print(f"нет такого примера: {f}", file=sys.stderr)
+            return 1
+    for f in dict.fromkeys(want):
+        r = copy_example(st, EX + f)
+        print(f"{f} -> {r['path']}" + ("" if r["copied"] else "  (такая копия уже есть)"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bb.py", description="Макетки p-bit: файлы макеток и схем → SVG, редактор, нетлист.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
@@ -107,6 +136,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--open", action="store_true", help="открыть браузер")
     s.set_defaults(fn=cmd_serve)
+    e = sub.add_parser("examples", help="примеры из репозитория: список или копия в свои проекты")
+    e.add_argument("--copy", nargs="+", metavar="ФАЙЛ", help="что скопировать (all — все схемы с их макетками)")
+    e.add_argument("--dir", default=str(HERE / "projects"), help="папка проектов")
+    e.set_defaults(fn=cmd_examples)
     r = sub.add_parser("render", help="SVG макетки или схемы")
     r.add_argument("file")
     r.add_argument("--instance", nargs="+")

@@ -1,0 +1,558 @@
+{
+ "format": "pbit-board/2",
+ "id": "pbit2",
+ "title": "Два p-бита на одной макетке A–J × 30",
+ "description": "Детали стоят строго вертикально или горизонтально. Выемки всех трёх LM358 — к ряду 1. Детали второго p-бита помечены штрихом (R1′, C1′ …).",
+ "rows": 30,
+ "rails": true,
+ "parts": [
+  {
+   "id": "U1",
+   "kind": "dip",
+   "size": 8,
+   "pin1": "e6",
+   "model": "LM358"
+  },
+  {
+   "id": "U2",
+   "kind": "dip",
+   "size": 8,
+   "pin1": "e13",
+   "model": "LM358"
+  },
+  {
+   "id": "U3",
+   "kind": "dip",
+   "size": 8,
+   "pin1": "e20",
+   "model": "LM358"
+  },
+  {
+   "id": "Q1",
+   "kind": "transistor",
+   "pins": {
+    "C": "d3",
+    "B": "d4",
+    "E": "d5"
+   }
+  },
+  {
+   "id": "Q2",
+   "kind": "transistor",
+   "pins": {
+    "E": "i26",
+    "B": "i27",
+    "C": "i28"
+   }
+  },
+  {
+   "id": "J1",
+   "kind": "wire",
+   "pins": [
+    "L-9",
+    "a9"
+   ]
+  },
+  {
+   "id": "J2",
+   "kind": "wire",
+   "pins": [
+    "L-16",
+    "a16"
+   ]
+  },
+  {
+   "id": "J3",
+   "kind": "wire",
+   "pins": [
+    "j6",
+    "R+6"
+   ]
+  },
+  {
+   "id": "J4",
+   "kind": "wire",
+   "pins": [
+    "j13",
+    "R+13"
+   ]
+  },
+  {
+   "id": "J5",
+   "kind": "wire",
+   "pins": [
+    "L-4",
+    "a4"
+   ],
+   "label": "база"
+  },
+  {
+   "id": "J6",
+   "kind": "wire",
+   "pins": [
+    "g7",
+    "g16"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J7",
+   "kind": "wire",
+   "pins": [
+    "L-30",
+    "R-30"
+   ],
+   "label": "общая земля"
+  },
+  {
+   "id": "J8",
+   "kind": "wire",
+   "pins": [
+    "d6",
+    "d10"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J9",
+   "kind": "wire",
+   "pins": [
+    "h9",
+    "h10"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J10",
+   "kind": "wire",
+   "pins": [
+    "L+11",
+    "f11"
+   ],
+   "color": "#2e8b57",
+   "label": "опора"
+  },
+  {
+   "id": "J11",
+   "kind": "wire",
+   "pins": [
+    "j20",
+    "R+20"
+   ]
+  },
+  {
+   "id": "J12",
+   "kind": "wire",
+   "pins": [
+    "L-23",
+    "a23"
+   ]
+  },
+  {
+   "id": "J13",
+   "kind": "wire",
+   "pins": [
+    "j27",
+    "R-27"
+   ],
+   "label": "база"
+  },
+  {
+   "id": "J14",
+   "kind": "wire",
+   "pins": [
+    "d15",
+    "d20"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J15",
+   "kind": "wire",
+   "pins": [
+    "g21",
+    "g24"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J16",
+   "kind": "wire",
+   "pins": [
+    "d22",
+    "d24"
+   ],
+   "color": "#13808a"
+  },
+  {
+   "id": "J17",
+   "kind": "wire",
+   "pins": [
+    "L+25",
+    "f25"
+   ],
+   "color": "#2e8b57",
+   "label": "опора"
+  },
+  {
+   "id": "R1",
+   "kind": "resistor",
+   "pins": [
+    "b1",
+    "b5"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R2",
+   "kind": "resistor",
+   "pins": [
+    "L+2",
+    "a2"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R3",
+   "kind": "resistor",
+   "pins": [
+    "L-1",
+    "L+1"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R4",
+   "kind": "resistor",
+   "pins": [
+    "L+8",
+    "a8"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R5",
+   "kind": "resistor",
+   "pins": [
+    "b6",
+    "b7"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R6",
+   "kind": "resistor",
+   "pins": [
+    "L+7",
+    "a7"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R7",
+   "kind": "resistor",
+   "pins": [
+    "j9",
+    "j11"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R8",
+   "kind": "resistor",
+   "pins": [
+    "h7",
+    "h8"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R9",
+   "kind": "resistor",
+   "pins": [
+    "i8",
+    "i11"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R13",
+   "kind": "resistor",
+   "pins": [
+    "h15",
+    "h18"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R14",
+   "kind": "resistor",
+   "pins": [
+    "i14",
+    "i17"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R15",
+   "kind": "resistor",
+   "pins": [
+    "j17",
+    "R-17"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R1′",
+   "kind": "resistor",
+   "pins": [
+    "g26",
+    "g29"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R4′",
+   "kind": "resistor",
+   "pins": [
+    "j23",
+    "j25"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R5′",
+   "kind": "resistor",
+   "pins": [
+    "h21",
+    "h22"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R6′",
+   "kind": "resistor",
+   "pins": [
+    "i22",
+    "i25"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R7′",
+   "kind": "resistor",
+   "pins": [
+    "L+22",
+    "a22"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R8′",
+   "kind": "resistor",
+   "pins": [
+    "b20",
+    "b21"
+   ],
+   "value": "100к"
+  },
+  {
+   "id": "R9′",
+   "kind": "resistor",
+   "pins": [
+    "L+21",
+    "a21"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R13′",
+   "kind": "resistor",
+   "pins": [
+    "b14",
+    "b17"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R14′",
+   "kind": "resistor",
+   "pins": [
+    "c13",
+    "c18"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "R15′",
+   "kind": "resistor",
+   "pins": [
+    "L-18",
+    "a18"
+   ],
+   "value": "10к"
+  },
+  {
+   "id": "C1",
+   "kind": "capacitor",
+   "pins": [
+    "c5",
+    "c8"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C2",
+   "kind": "capacitor",
+   "pins": [
+    "e10",
+    "f10"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C4",
+   "kind": "capacitor",
+   "pins": [
+    "L-3",
+    "L+3"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C5",
+   "kind": "capacitor",
+   "pins": [
+    "j15",
+    "R-15"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C6",
+   "kind": "capacitor",
+   "pins": [
+    "R-5",
+    "R+5"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C7",
+   "kind": "capacitor",
+   "pins": [
+    "R-12",
+    "R+12"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C8",
+   "kind": "capacitor",
+   "pins": [
+    "R-19",
+    "R+19"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C1′",
+   "kind": "capacitor",
+   "pins": [
+    "h23",
+    "h26"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C2′",
+   "kind": "capacitor",
+   "pins": [
+    "e24",
+    "f24"
+   ],
+   "value": "100н"
+  },
+  {
+   "id": "C5′",
+   "kind": "capacitor",
+   "pins": [
+    "L-14",
+    "a14"
+   ],
+   "value": "100н"
+  }
+ ],
+ "ports": [
+  {
+   "name": "V9_1",
+   "hole": "e1",
+   "dir": "power",
+   "note": "+9,3 В"
+  },
+  {
+   "name": "V9_2",
+   "hole": "f29",
+   "dir": "power",
+   "note": "+9,3 В"
+  },
+  {
+   "name": "3V3",
+   "hole": "e2",
+   "dir": "power"
+  },
+  {
+   "name": "GND",
+   "hole": "L-5",
+   "dir": "gnd",
+   "note": "GND ESP / минус 9,3 В"
+  },
+  {
+   "name": "USB5V",
+   "hole": "R+2",
+   "dir": "power",
+   "note": "5 В USB"
+  },
+  {
+   "name": "OUT1",
+   "hole": "g17",
+   "dir": "out",
+   "control": true,
+   "note": "p-бит 1 → GPIO34",
+   "label_side": "right"
+  },
+  {
+   "name": "TH1",
+   "hole": "g18",
+   "dir": "in",
+   "control": true,
+   "note": "порог p-бита 1 ← GPIO25",
+   "label_side": "right"
+  },
+  {
+   "name": "TH2",
+   "hole": "e17",
+   "dir": "in",
+   "control": true,
+   "note": "порог p-бита 2 ← GPIO26",
+   "label_side": "left"
+  },
+  {
+   "name": "OUT2",
+   "hole": "e18",
+   "dir": "out",
+   "control": true,
+   "note": "p-бит 2 → GPIO35",
+   "label_side": "left"
+  }
+ ],
+ "notes": [
+  "p-бит 1: Q1 → U1 → U2 (выводы 5,6,7) → GPIO34, порог GPIO25.",
+  "p-бит 2: Q2 → U3 (5,6,7, затем 3,2,1) → U2 (выводы 3,2,1) → GPIO35, порог GPIO26.",
+  "Q1: C d3, B d4, E d5.  Q2: E i26, B i27, C i28.  Коллекторы свободны.",
+  "L− и R− — общая земля, R+ — 5 В USB, L+ — опора 1,66 В (R2/R3 от 3V3).",
+  "J10 и J17 переносят опору на правую половину рядов 11 и 25.",
+  "+9,3 В подаётся двумя проводами: в e1 и f29.",
+  "Детали к L+/R− проходят над соседней шиной без контакта."
+ ]
+}

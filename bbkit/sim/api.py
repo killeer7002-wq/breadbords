@@ -7,10 +7,11 @@ numpy импортируется лениво: если его нет, реда�
 from __future__ import annotations
 
 import math
+import os
 import secrets
 import threading
 
-_state = {"run": None, "stand": None, "term": None}
+_state = {"run": None, "stand": None, "term": None, "ws": None, "mirror": None}
 TOKEN = secrets.token_hex(16)   # терминал выполняет команды: только со страницы этого сервера
 _lock = threading.RLock()
 MAX_STEPS = 200_000          # столько шагов записываем без прореживания
@@ -23,13 +24,14 @@ def _need_numpy():
         raise ValueError("для симуляции нужен numpy: pip install numpy")
 
 
-def _check_local(handler, token=True):
+def _check_local(handler, token=True, q=None):
     """Терминал = выполнение команд. Защита от чужих страниц: Host только локальный (DNS rebinding),
     и секретный заголовок X-BB-Token, который чужой сайт не может ни прочитать, ни подставить (CSRF)."""
     host = (handler.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise PermissionError("терминал доступен только по адресу 127.0.0.1")
-    if token and not secrets.compare_digest(handler.headers.get("X-BB-Token") or "", TOKEN):
+    given = handler.headers.get("X-BB-Token") or (q or {}).get("t") or ""
+    if token and not secrets.compare_digest(given, TOKEN):
         raise PermissionError("неверный ключ терминала, обновите страницу")
 
 
@@ -81,9 +83,20 @@ def _term_post(handler, path, body):
                 handle_post(handler, "/api/sim/stand/start", body)
             if _state["stand"]:
                 port = _state["stand"].port.path
-            _state["term"] = term.Terminal(cwd, port)
+            ws = None
+            _stop_env()
+            if body.get("env", True):
+                from .workspace import Workspace, MirrorDaemon, _sync_text
+                ws = Workspace(cwd)
+                st = ws.sync_from_project()
+                _state["ws"], _state["mirror"] = ws, MirrorDaemon(ws)
+            _state["term"] = term.Terminal(cwd, port, ws)
+            if ws is not None:
+                with _state["term"].lock:
+                    _state["term"].buf[:0] = (_sync_text(st).replace("\n", "\r\n") + "\r\n").encode()
             return {"running": True, **_state["term"].read(0)}
         if path == "/api/sim/term/stop":
+            _stop_env()
             if t:
                 t.close()
             _state["term"] = None
@@ -102,9 +115,71 @@ def _term_post(handler, path, body):
     raise ValueError("нет такого адреса терминала")
 
 
+def _stop_env():
+    if _state.get("mirror"):
+        _state["mirror"].stop()
+    _state["mirror"] = None
+
+
+def _ws():
+    ws = _state.get("ws")
+    if ws is None:
+        raise ValueError("среда не открыта: откройте папку проекта на вкладке «Терминал»")
+    return ws
+
+
+def _env_get(handler, path, q):
+    _check_local(handler, q=q)
+    ws = _ws()
+    if path == "/api/sim/env/info":
+        return ws.info()
+    if path == "/api/sim/env/runs":
+        return {"runs": ws.runs()}
+    if path == "/api/sim/env/compare":
+        return ws.compare(q.get("a", ""), q.get("b", ""))
+    if path == "/api/sim/env/file":        # картинки прогонов для вкладки «Сравнение»
+        import mimetypes
+        from pathlib import Path
+        p = ws.env_path(q.get("path", ""))
+        real = Path(os.path.realpath(p))
+        if not (ws._inside(real, Path(os.path.realpath(ws.root))) or ws._inside(real, ws.src)):
+            raise PermissionError("файл вне среды и проекта")
+        if not real.is_file() or real.stat().st_size > 50_000_000:
+            raise ValueError("нет такого файла")
+        ctype = mimetypes.guess_type(real.name)[0] or "application/octet-stream"
+        if ctype not in ("image/png", "image/jpeg", "image/svg+xml", "text/plain", "text/markdown", "application/json"):
+            ctype = "text/plain; charset=utf-8"
+        return (200, real.read_bytes(), ctype)
+    raise ValueError("нет такого адреса среды")
+
+
+def _env_post(handler, path, body):
+    from .workspace import Mount, _sync_text
+    _check_local(handler)
+    ws = _ws()
+    if path == "/api/sim/env/sync":
+        st = ws.sync_from_project()
+        return {"text": _sync_text(st), **ws.info()}
+    if path == "/api/sim/env/mount":
+        env_rel = ws.rel_env(ws.env_path(body.get("env", "")))
+        (ws.root / env_rel).mkdir(parents=True, exist_ok=True)
+        ws.add_mount(Mount("out", env_rel, str(body.get("proj", "")).strip() or env_rel))
+        ws.push_mirrors()
+        return ws.info()
+    if path == "/api/sim/env/unmount":
+        ws.remove_mount(str(body.get("env", "")))
+        return ws.info()
+    if path == "/api/sim/env/export":
+        n, dp = ws.export(str(body.get("env", "")), str(body.get("out", "")))
+        return {"files": n, "to": str(dp)}
+    raise ValueError("нет такого адреса среды")
+
+
 def handle_get(handler, path, q):
     if path.startswith("/api/sim/term/"):
         return _term_get(handler, path, q)
+    if path.startswith("/api/sim/env/"):
+        return _env_get(handler, path, q)
     _need_numpy()
     from . import models
     if path == "/api/sim/schema":
@@ -121,6 +196,8 @@ def handle_get(handler, path, q):
 def handle_post(handler, path, body):
     if path.startswith("/api/sim/term/"):
         return _term_post(handler, path, body)
+    if path.startswith("/api/sim/env/"):
+        return _env_post(handler, path, body)
     _need_numpy()
     from . import adapt
     from .session import Run, Stand
@@ -178,6 +255,7 @@ def _safe(fn):
 
 
 def _shutdown():
+    _stop_env()
     t = _state.get("term")
     if t:
         t.close()

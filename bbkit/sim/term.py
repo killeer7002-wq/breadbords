@@ -109,7 +109,11 @@ def shim_dir() -> str:
     return str(d)
 
 
-def shell_env(port: str | None, cwd: str) -> dict:
+BB_PY = Path(__file__).resolve().parents[2] / "bb.py"
+
+
+def shell_env(port: str | None, cwd: str, ws=None) -> dict:
+    """ws — среда (workspace.Workspace): тогда в PATH команды export_dir, mount_dir, real, …"""
     env = dict(os.environ)
     if port:
         env["BB_VIRTUAL_SERIAL"] = port
@@ -123,8 +127,14 @@ def shell_env(port: str | None, cwd: str) -> dict:
         bindir = os.path.dirname(sys.executable)
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
         env["VIRTUAL_ENV"] = sys.prefix
+    if ws is not None:
+        from .workspace import write_bin
+        env["BB_PROJECT"] = str(ws.src)
+        env["BB_ENV"] = str(ws.root)
+        env["BB_SHIM_DIR"] = shim_dir()
+        env["PATH"] = str(write_bin(Path(shim_dir()), sys.executable, str(BB_PY))) + os.pathsep + env.get("PATH", "")
     env["TERM"] = "dumb"
-    env["PS1"] = r"[стенд-сим] \W$ "
+    env["PS1"] = (r"[среда" + (" + стенд" if port else "") + r"] \W$ ") if ws is not None else r"[стенд-сим] \W$ "
     env.pop("PROMPT_COMMAND", None)
     return env
 
@@ -134,9 +144,10 @@ class Terminal:
 
     MAX = 2_000_000
 
-    def __init__(self, cwd: str, port: str | None):
+    def __init__(self, cwd: str, port: str | None, ws=None):
         import pty
-        cwd = str(Path(cwd).expanduser().resolve())
+        self.ws = ws
+        cwd = str(ws.root if ws is not None else Path(cwd).expanduser().resolve())
         if not Path(cwd).is_dir():
             raise ValueError(f"нет такой папки: {cwd}")
         self.cwd = cwd
@@ -144,11 +155,16 @@ class Terminal:
         self.master, slave = pty.openpty()
         shell = os.environ.get("BB_SHELL", "/bin/bash")
         args = [shell, "--noprofile", "--norc", "--noediting", "-i"] if shell.endswith("bash") else [shell, "-i"]
-        self.proc = subprocess.Popen(args, cwd=cwd, env=shell_env(port, cwd), stdin=slave, stdout=slave,
+        self.proc = subprocess.Popen(args, cwd=cwd, env=shell_env(port, cwd, ws), stdin=slave, stdout=slave,
                                      stderr=slave, start_new_session=True, close_fds=True,
                                      preexec_fn=_take_tty)
         os.close(slave)
-        hello = f"Папка проекта: {cwd}\r\n"
+        if ws is not None:
+            hello = (f"Проект: {ws.src}\r\nСреда (копия, сюда пишут программы): {cwd}\r\n"
+                     "Команды среды: export_dir, mount_dir, unmount_dir, mounts, real, runs, compare_runs, "
+                     "env_sync; справка: env_help\r\n")
+        else:
+            hello = f"Папка проекта: {cwd}\r\n"
         if port:
             hello += f"Виртуальная ESP32: {port} (программы на Python найдут её как /dev/ttyUSB*, путь также в $BB_PORT)\r\n"
         else:
@@ -200,7 +216,8 @@ class Terminal:
         if cut:
             data, end = data[:-cut], end - cut
         return {"pos": end, "text": data.decode(errors="replace"), "alive": self.proc.poll() is None,
-                "cwd": self.cwd, "port": self.port, "lost": pos < self.base}
+                "cwd": self.cwd, "port": self.port, "lost": pos < self.base,
+                "project": str(self.ws.src) if self.ws is not None else None}
 
     def close(self):
         try:

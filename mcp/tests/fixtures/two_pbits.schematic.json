@@ -1,0 +1,67 @@
+{
+ "format": "pbit-schematic/2",
+ "name": "Два однобитных p-бита (блоками) + ESP32",
+ "instances": [
+  {
+   "id": "ESP",
+   "board": "boards/esp32.board.json",
+   "position": [
+    306,
+    9
+   ],
+   "rotation": 0,
+   "view": "full"
+  },
+  {
+   "id": "LIN1",
+   "board": "boards/links.json",
+   "position": [
+    -90,
+    -414
+   ],
+   "rotation": 270,
+   "view": "full"
+  },
+  {
+   "id": "PBI1",
+   "board": "boards/pbit2.board.json",
+   "position": [
+    702,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  },
+  {
+   "id": "PBI2",
+   "board": "boards/pbit2.board.json",
+   "position": [
+    -90,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  }
+ ],
+ "links": [
+  {
+   "from": "PBI1.GND",
+   "to": "ESP.GND"
+  },
+  {
+   "from": "PBI2.GND",
+   "to": "ESP.GND"
+  },
+  {
+   "from": "PBI2.USB5V",
+   "to": "ESP.5V"
+  },
+  {
+   "from": "PBI1.USB5V",
+   "to": "ESP.5V"
+  }
+ ],
+ "ground": [
+  "ESP.GND"
+ ]
+}

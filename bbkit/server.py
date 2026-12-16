@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import shutil
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,16 +35,94 @@ def register_post(prefix: str, fn):
     EXTRA_POST[prefix] = fn
 
 
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
+EX = "@examples/"  # примеры из репозитория видны в редакторе под этим префиксом, только для чтения
+
+
+def is_example(rel: str) -> bool:
+    return str(rel).startswith(EX)
+
+
 class State:
     def __init__(self, projects_dir: Path):
         self.dir = projects_dir.resolve()
         self.lock = threading.Lock()
 
-    def safe(self, rel: str) -> Path:
-        p = (self.dir / rel).resolve()
-        if p != self.dir and self.dir not in p.parents:
+    def safe(self, rel: str, write: bool = False) -> Path:
+        rel = str(rel)
+        root = self.dir
+        if is_example(rel):
+            if write:
+                raise PermissionError("примеры только для чтения — нажмите «Копировать в мои проекты»")
+            root, rel = EXAMPLES_DIR.resolve(), rel[len(EX):]
+        p = (root / rel).resolve()
+        if p != root and root not in p.parents:
             raise PermissionError("путь вне папки проектов")
         return p
+
+    def rel(self, p: Path) -> str:
+        """Обратно: путь для редактора (примеры — с префиксом @examples/)."""
+        ex = EXAMPLES_DIR.resolve()
+        if p == ex or ex in p.parents:
+            return EX + p.relative_to(ex).as_posix()
+        return p.relative_to(self.dir).as_posix()
+
+
+def _same_json(a: Path, b: Path) -> bool:
+    try:
+        return json.loads(a.read_text(encoding="utf-8")) == json.loads(b.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+
+
+def copy_example(state: "State", rel: str, to_dir: str = "") -> dict:
+    """Копирует пример в папку проектов, ничего не перезаписывая.
+    Схема уезжает в свою папку <имя>/ вместе с макетками, на которые ссылается;
+    одиночная макетка — в <to_dir>/boards/ (to_dir — папка схемы, куда её добавляют). Если такая же копия уже есть — она и возвращается."""
+    if not is_example(rel):
+        raise ValueError("это не пример")
+    src = state.safe(rel)
+    ex_root = EXAMPLES_DIR.resolve()
+    data = json.loads(src.read_text(encoding="utf-8"))
+    kind = M.file_kind(data)
+    if kind == "schematic":
+        files = [src]
+        for i in M.normalize_schematic(data).get("instances", []):
+            ref = i.get("board")
+            if isinstance(ref, str) and ref != "_self":
+                bp = (src.parent / ref).resolve()
+                if bp.is_file() and ex_root in bp.parents and bp not in files:
+                    files.append(bp)
+        stem = src.name.split(".")[0]
+        base_dir = src.parent  # структура относительно папки схемы сохраняется
+        for n in range(1, 100):
+            dest_dir = state.dir / (stem if n == 1 else f"{stem}_{n}")
+            pairs = [(f, dest_dir / f.relative_to(base_dir)) for f in files if base_dir in f.parents]
+            if not dest_dir.exists() or all(d.is_file() and _same_json(f, d) for f, d in pairs):
+                break
+        else:
+            raise ValueError("не нашлось свободного имени папки")
+        main = dest_dir / src.relative_to(base_dir)
+    elif kind == "board":
+        stem = src.name[: -len(".board.json")] if src.name.endswith(".board.json") else src.stem
+        for n in range(1, 100):
+            main = state.safe(to_dir, write=True) / "boards" / (f"{stem}.board.json" if n == 1 else f"{stem}_{n}.board.json")
+            if not main.exists() or _same_json(src, main):
+                break
+        else:
+            raise ValueError("не нашлось свободного имени файла")
+        pairs = [(src, main)]
+    else:
+        raise M.ProjectError("это не макетка и не схема")
+    copied = []
+    with state.lock:
+        for f, d in pairs:
+            if d.exists():
+                continue  # такая же копия уже есть
+            d.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, d)
+            copied.append(d.relative_to(state.dir).as_posix())
+    return {"path": main.relative_to(state.dir).as_posix(), "copied": copied, "kind": kind}
 
 
 def _ctx(body: dict):
@@ -117,9 +196,13 @@ def make_handler(state: State):
                 return self._err(str(e))
 
         def _list_files(self):
+            ex = EXAMPLES_DIR.resolve()
+            files = [(state.dir, p) for p in sorted(state.dir.rglob("*.json")) if ex not in p.parents]
+            if ex.is_dir() and ex != state.dir:  # примеры показываются отдельным разделом
+                files += [(ex, p) for p in sorted(ex.rglob("*.json"))]
             out = []
-            for p in sorted(state.dir.rglob("*.json")):
-                rel = p.relative_to(state.dir)
+            for root, p in files:
+                rel = p.relative_to(root)
                 if any(x.startswith(".") for x in rel.parts) or not p.is_file():
                     continue
                 try:
@@ -129,7 +212,7 @@ def make_handler(state: State):
                 kind = M.file_kind(data)
                 if kind == "unknown":
                     continue
-                out.append({"path": rel.as_posix(), "kind": kind,
+                out.append({"path": state.rel(p), "kind": kind, "example": root == ex,
                             "title": data.get("name") or data.get("title") or data.get("id") or ""})
             return out
 
@@ -140,10 +223,11 @@ def make_handler(state: State):
             if kind == "schematic":
                 s = M.normalize_schematic(data)
                 boards, errors = M.resolve_boards(s, p.parent)
-                return {"path": p.relative_to(state.dir).as_posix(), "kind": kind, "data": s,
-                        "boards": boards, "errors": errors}
+                return {"path": state.rel(p), "kind": kind, "data": s, "boards": boards, "errors": errors,
+                        "example": is_example(state.rel(p))}
             if kind == "board":
-                return {"path": p.relative_to(state.dir).as_posix(), "kind": kind, "data": M.normalize_board(data)}
+                return {"path": state.rel(p), "kind": kind, "data": M.normalize_board(data),
+                        "example": is_example(state.rel(p))}
             raise M.ProjectError("это не файл макетки и не файл схемы")
 
         def _static(self, name: str):
@@ -177,6 +261,8 @@ def make_handler(state: State):
                     return self._send(200, M.to_spice(s, boards).encode("utf-8"), "text/plain; charset=utf-8")
                 if u.path == "/api/file":
                     return self._json(self._save(body))
+                if u.path == "/api/examples/copy":
+                    return self._json(copy_example(state, str(body.get("path", "")), str(body.get("dir", ""))))
                 if u.path == "/api/dir":
                     d = Path(str(body.get("dir", ""))).expanduser().resolve()
                     if not d.is_dir():
@@ -201,7 +287,7 @@ def make_handler(state: State):
                 data = M.normalize_board(data)
             else:
                 raise M.ProjectError("сохранять можно только макетку или схему")
-            p = state.safe(rel)
+            p = state.safe(rel, write=True)
             with state.lock:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 tmp = p.with_name(p.name + ".tmp")

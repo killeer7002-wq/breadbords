@@ -64,3 +64,16 @@ body.sim-open #canvas circle.hole[data-sim-v] { stroke: #0003; stroke-width: .5;
 .sim-term-dirs { display: flex; flex-wrap: wrap; gap: 4px; }
 .sim-term-dirs button { font-size: 12px; }
 .sim-body:has(.sim-term) { display: flex; flex-direction: column; }
+.sim-env { border: 1px solid var(--border, #e1e5ec); border-radius: 6px; padding: 4px 8px; margin-bottom: 6px; max-height: 45%; overflow: auto; font-size: 12px; }
+.sim-env[hidden] { display: none; }
+.sim-env input { min-width: 180px; }
+.sim-env code { background: var(--panel-2, #f0f2f5); padding: 1px 5px; border-radius: 3px; }
+.sim-env-msg { margin: 4px 0; white-space: pre-wrap; font: 12px var(--font-mono, monospace); color: var(--muted, #5a6475); }
+.sim-compare select { max-width: 42%; }
+.sim-cmp td { font-family: var(--font-mono, monospace); }
+.sim-cmp td:first-child { font-family: var(--font, inherit); text-align: left; }
+.sim-cmp td small { color: var(--muted, #5a6475); }
+.sim-cmp tr.sim-cmp-big td { background: color-mix(in srgb, var(--warn, #9a6700) 14%, transparent); }
+.sim-cmp-figs { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.sim-cmp-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sim-cmp-pair img { width: 100%; background: #fff; border: 1px solid var(--border, #e1e5ec); border-radius: 4px; }

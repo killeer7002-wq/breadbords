@@ -1,0 +1,105 @@
+{
+ "format": "pbit-schematic/2",
+ "name": "Варианты и множественные связи: три p-бита + ESP32",
+ "instances": [
+  {
+   "id": "P1",
+   "board": "boards/pbit1.board.json",
+   "position": [
+    0,
+    0
+   ],
+   "rotation": 0,
+   "view": "block"
+  },
+  {
+   "id": "P2",
+   "board": "boards/pbit1.board.json",
+   "variant": "r13_47k",
+   "position": [
+    0,
+    250
+   ],
+   "rotation": 0,
+   "view": "block"
+  },
+  {
+   "id": "P3",
+   "board": "boards/pbit1.board.json",
+   "variant": "soft",
+   "position": [
+    0,
+    500
+   ],
+   "rotation": 0,
+   "view": "block"
+  },
+  {
+   "id": "ESP",
+   "board": "boards/esp32.board.json",
+   "position": [
+    480,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  }
+ ],
+ "links": [
+  {
+   "from": "P1.OUT",
+   "to": "ESP.IO34"
+  },
+  {
+   "from": "P1.TH",
+   "to": "ESP.IO25"
+  },
+  {
+   "from": "P2.OUT",
+   "to": "ESP.IO35"
+  },
+  {
+   "from": "P2.TH",
+   "to": "ESP.IO26"
+  },
+  {
+   "name": "GND",
+   "ends": [
+    "ESP.GND",
+    "P1.GND",
+    "P2.GND",
+    "P3.GND"
+   ]
+  },
+  {
+   "name": "3V3",
+   "ends": [
+    "ESP.3V3",
+    "P1.3V3",
+    "P2.3V3",
+    "P3.3V3"
+   ]
+  },
+  {
+   "name": "5V",
+   "ends": [
+    "ESP.5V",
+    "P1.USB5V",
+    "P2.USB5V",
+    "P3.USB5V"
+   ]
+  },
+  {
+   "name": "9V3",
+   "ends": [
+    "ESP.V9",
+    "P1.V9",
+    "P2.V9",
+    "P3.V9"
+   ]
+  }
+ ],
+ "ground": [
+  "ESP.GND"
+ ]
+}

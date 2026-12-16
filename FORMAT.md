@@ -10,7 +10,7 @@
 Правка файла макетки меняет все её экземпляры. ESP32 — это не особый блок, а деталь на своей
 макетке (`esp32.board.json`), со своими выходами, и связывается с остальными так же, через связи.
 
-Примеры: `projects/boards/*.board.json`, `projects/*.schematic.json`.
+Примеры: `examples/boards/*.board.json`, `examples/*.schematic.json` (свои файлы — в `projects/`, она не в git).
 
 ## Макетка: `*.board.json`
 
@@ -158,7 +158,7 @@
 ```python
 from bbkit import model as M, render as R
 
-s, boards, kind = M.load_any("projects/two_pbits.schematic.json")  # или *.board.json
+s, boards, kind = M.load_any("examples/two_pbits.schematic.json")  # или *.board.json
 # s — схема, boards — {ссылка из instance.board: макетка}, kind — "schematic" | "board"
 # файл одной макетки превращается в схему из одного экземпляра (id = id макетки)
 
@@ -178,7 +178,8 @@ M.link_ends(link), M.is_multi(link), M.peer_labels(s), M.copy_instance(s, iid)  
 ```
 
 Сервер (`bbkit/server.py`): `GET /api/library`, `GET /api/files`, `GET /api/file?path=`,
-`POST /api/file {path, data}`, `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}`,
+`POST /api/file {path, data}` (пути `@examples/…` — примеры, только чтение),
+`POST /api/examples/copy {path, dir?}` (копия примера в папку проектов, без перезаписи), `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}`,
 `POST /api/netlist`, `POST /api/spice`, `POST /api/validate` (тело `{schematic, boards}` или `{board}`).
 Свои адреса: `server.register_get(prefix, fn)` / `server.register_post(prefix, fn)`.
 CLI: `cli.build_parser()` возвращает argparse-парсер, к нему можно добавить подкоманды.

@@ -13,7 +13,7 @@ try:
 except ImportError:  # симуляция без numpy не работает, остальной редактор — работает
     np = None
 
-PROJ = HERE / "projects"
+PROJ = HERE / "examples"  # примеры из репозитория (projects/ — личная папка, не в git)
 
 
 def part(key, kind, pins, value="", model="", sim=None):
@@ -239,6 +239,66 @@ class TestDeps(unittest.TestCase):
                 del os.environ["BB_NO_AUTO_DEPS"]
             else:
                 os.environ["BB_NO_AUTO_DEPS"] = old
+
+
+class TestWorkspace(unittest.TestCase):
+    """Среда: копия проекта, .mounts, зеркала, запуск «на настоящей установке», сравнение."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.src = t / "proj"
+        (self.src / "data" / "old").mkdir(parents=True)
+        (self.src / "pkg").mkdir()
+        (self.src / "pkg" / "a.py").write_text("A = 1\n")
+        (self.src / "data" / "old" / "results.json").write_text('{"V0_mV": 1600, "VT_mV": 80}')
+        from bbkit.sim.workspace import Workspace
+        self.ws = Workspace(self.src, root=t / "env")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_import_mounts_and_isolation(self):
+        ws = self.ws
+        st = ws.sync_from_project()
+        self.assertEqual(st["created_mounts"], ["data@real <- data"])
+        self.assertTrue((ws.root / "pkg" / "a.py").exists())
+        self.assertFalse((ws.root / "data").exists())                 # данные не копируются …
+        self.assertTrue((ws.root / "data@real" / "old" / "results.json").exists())   # … а видны как @real
+        (ws.root / "data" / "sim").mkdir(parents=True)
+        (ws.root / "data" / "sim" / "results.json").write_text('{"V0_mV": 1610, "VT_mV": 80}')
+        self.assertFalse((self.src / "data" / "sim").exists())       # запись в среде не попала в проект
+        # правка в проекте приходит в среду, правка в среде не затирается молча
+        (self.src / "pkg" / "a.py").write_text("A = 2\n")
+        (self.src / "pkg" / "b.py").write_text("B = 1\n")
+        st = ws.sync_from_project()
+        self.assertEqual((ws.root / "pkg" / "a.py").read_text(), "A = 2\n")
+        self.assertTrue((ws.root / "pkg" / "b.py").exists())
+        c = ws.compare("data/sim", "data@real/old")
+        v0 = next(r for r in c["rows"] if r["key"] == "V0_mV")
+        self.assertEqual(v0["diff"], -10)
+
+    def test_mirror_export_and_real(self):
+        import sys as _sys
+        from bbkit.sim.workspace import Mount
+        ws = self.ws
+        ws.sync_from_project()
+        (ws.root / "out").mkdir()
+        (ws.root / "out" / "x.txt").write_text("1")
+        ws.add_mount(Mount("out", "out", "exported"))
+        self.assertIn("out -> exported", (self.src / ".mounts").read_text())
+        ws.push_mirrors()
+        self.assertEqual((self.src / "exported" / "x.txt").read_text(), "1")
+        n, dp = ws.export("pkg", "pkg_copy")
+        self.assertEqual(n, 1)
+        self.assertTrue((self.src / "pkg_copy" / "a.py").exists())
+        code, res = ws.run_real([_sys.executable, "-c",
+                                 "import os; os.makedirs('logs2', exist_ok=True); open('logs2/r.txt','w').write('real')"])
+        self.assertEqual(code, 0)
+        self.assertIn("logs2@real <- logs2", res["added_mounts"])
+        self.assertEqual((ws.root / "logs2@real" / "r.txt").read_text(), "real")
+        self.assertIn("logs2@real <- logs2", (self.src / ".mounts").read_text())
 
 
 if __name__ == "__main__":

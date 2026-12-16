@@ -1,0 +1,89 @@
+{
+ "format": "pbit-schematic/2",
+ "name": "Два однобитных p-бита (блоками) + ESP32",
+ "instances": [
+  {
+   "id": "P1",
+   "board": "boards/pbit1.board.json",
+   "position": [
+    0,
+    0
+   ],
+   "rotation": 0,
+   "view": "block"
+  },
+  {
+   "id": "P2",
+   "board": "boards/pbit1.board.json",
+   "position": [
+    0,
+    260
+   ],
+   "rotation": 0,
+   "view": "block"
+  },
+  {
+   "id": "ESP",
+   "board": "boards/esp32.board.json",
+   "position": [
+    460,
+    0
+   ],
+   "rotation": 0,
+   "view": "full"
+  }
+ ],
+ "links": [
+  {
+   "from": "P1.OUT",
+   "to": "ESP.IO34"
+  },
+  {
+   "from": "P1.TH",
+   "to": "ESP.IO25"
+  },
+  {
+   "from": "P2.OUT",
+   "to": "ESP.IO35"
+  },
+  {
+   "from": "P2.TH",
+   "to": "ESP.IO26"
+  },
+  {
+   "from": "P1.3V3",
+   "to": "ESP.3V3"
+  },
+  {
+   "from": "P1.GND",
+   "to": "ESP.GND"
+  },
+  {
+   "from": "P1.USB5V",
+   "to": "ESP.5V"
+  },
+  {
+   "from": "P1.V9",
+   "to": "ESP.V9"
+  },
+  {
+   "from": "P2.3V3",
+   "to": "ESP.3V3"
+  },
+  {
+   "from": "P2.GND",
+   "to": "ESP.GND"
+  },
+  {
+   "from": "P2.USB5V",
+   "to": "ESP.5V"
+  },
+  {
+   "from": "P2.V9",
+   "to": "ESP.V9"
+  }
+ ],
+ "ground": [
+  "ESP.GND"
+ ]
+}

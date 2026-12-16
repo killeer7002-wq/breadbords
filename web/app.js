@@ -74,6 +74,9 @@ function relPath(fromDir, to) {
   let i = 0; while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
   return [...Array(a.length - i).fill(".."), ...b.slice(i)].join("/");
 }
+const EX = "@examples/";                       // примеры из репозитория: только чтение
+const isEx = (p) => String(p || "").startsWith(EX);
+const openPath = () => (st.schematic ? st.schPath : st.mode === "board" ? st.ref : "");
 const boardFilePath = (ref) => (st.schematic ? joinPath(dirname(st.schPath), ref) : ref);
 const slug = (s) => (String(s || "x").trim().replace(/[\\/:*?"<>|\s]+/g, "_") || "x");
 const prettyHole = (h) => String(h).replace("-", "−");
@@ -285,13 +288,18 @@ async function loadFiles() {
 }
 function renderLeft() {
   const fl = $("#fileList"); fl.innerHTML = "";
-  for (const [kind, title] of [["schematic", "Схемы"], ["board", "Макетки"]]) {
+  const own = st.files.filter((x) => !isEx(x.path)), ex = st.files.filter((x) => isEx(x.path));
+  const groups = [["Схемы", own.filter((x) => x.kind === "schematic")], ["Макетки", own.filter((x) => x.kind === "board")],
+    ["Примеры (только чтение)", [...ex.filter((x) => x.kind === "schematic"), ...ex.filter((x) => x.kind === "board")]]];
+  if (!own.length) fl.append(el("li", { class: "muted empty" }, "Своих файлов пока нет: создайте схему или макетку кнопками сверху, или откройте пример и нажмите «Копировать в мои проекты»."));
+  for (const [title, list] of groups) {
+    if (!list.length) continue;
     fl.append(el("li", { class: "group" }, title));
-    for (const f of st.files.filter((x) => x.kind === kind)) {
-      const isOpen = kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
-      const li = el("li", { class: isOpen ? "sel" : "", title: f.path, onclick: () => openFile(f.path) },
-        el("span", { class: "fname" }, f.path), el("span", { class: "muted" }, f.title));
-      if (kind === "board" && st.schematic) li.append(el("button", { class: "mini", title: "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
+    for (const f of list) {
+      const isOpen = f.kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
+      const li = el("li", { class: (isOpen ? "sel" : "") + (isEx(f.path) ? " example" : ""), title: f.path, onclick: () => openFile(f.path) },
+        el("span", { class: "fname" }, isEx(f.path) ? f.path.slice(EX.length) : f.path), el("span", { class: "muted" }, f.title));
+      if (f.kind === "board" && st.schematic) li.append(el("button", { class: "mini", title: isEx(f.path) ? "скопировать пример в мои проекты и добавить экземпляр в схему" : "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
       fl.append(li);
     }
   }
@@ -337,7 +345,29 @@ async function openFile(path) {
     persist(); resetView(); refresh();
   } catch (e) { alert("Не открылся файл: " + e.message); }
 }
+// пример -> своя копия в папке проектов (ничего не перезаписывается; та же копия переиспользуется)
+async function copyOpenExample(ask = true) {
+  const path = openPath();
+  if (!isEx(path)) return true;
+  if (ask && !confirm("Это пример из репозитория — он только для чтения.\nСкопировать его в ваши проекты и продолжить работу с копией?")) return false;
+  let r;
+  try { r = await api("/api/examples/copy", { path }); } catch (e) { alert("Не скопировалось: " + e.message); return false; }
+  if (st.schematic) st.schPath = r.path;
+  else {
+    const old = st.ref, b = st.boards[old], dirty = st.dirty.has(old);
+    delete st.boards[old]; st.dirty.delete(old);
+    st.ref = r.path; st.boards[r.path] = b; if (dirty) st.dirty.add(r.path);
+  }
+  persist(); await loadFiles(); refresh();
+  $("#savedAs").textContent = "скопировано в " + r.path;
+  return true;
+}
 async function addInstance(filePath) {
+  if (isEx(st.schPath) && !(await copyOpenExample())) return;
+  if (isEx(filePath)) {
+    try { filePath = (await api("/api/examples/copy", { path: filePath, dir: dirname(st.schPath) })).path; await loadFiles(); }
+    catch (e) { return alert("Не скопировалось: " + e.message); }
+  }
   const ref = relPath(dirname(st.schPath), filePath);
   if (!st.boards[ref]) {
     try { st.boards[ref] = (await api("/api/file?path=" + encodeURIComponent(filePath))).data; }
@@ -363,6 +393,7 @@ function openBoard(ref, variant = null, fromInst = null) {
 }
 function backToSchematic() { st.mode = "schematic"; st.ref = null; st.variant = null; st.eff = null; persist(); resetView(); refresh(); }
 async function saveAll() {
+  if (isEx(openPath()) && !(await copyOpenExample())) return;
   try {
     if (st.schematic && (!st.schPath || st.dirty.has("#schematic"))) {
       if (!st.schPath) {
@@ -384,6 +415,7 @@ async function saveAll() {
 // «Сохранить как»: то, что сейчас на экране (базовая или вариант), уходит в новый файл;
 // исходная макетка возвращается к сохранённому виду, экземпляр можно переключить на новую.
 async function saveBoardAs({ detach = false } = {}) {
+  if (isEx(openPath()) && !(await copyOpenExample())) return;
   const base = baseBoard(); if (!base) return;
   const cur = clone(curBoard()); delete cur.variant;
   const stem = slug((st.variant ? `${base.id}_${st.variant}` : `${base.id}_2`));
@@ -529,7 +561,7 @@ const VIEWS = [
 const viewName = (v) => (VIEWS.find((x) => x[0] === v) || VIEWS[0])[1];
 function viewSwitch(value, onchange) {
   return el("div", { class: "seg" }, VIEWS.map(([v, t, d]) =>
-    el("button", { class: v === (value || "full") ? "on" : "", title: d, onclick: () => onchange(v) }, t)));
+    el("button", { class: value !== null && v === (value || "full") ? "on" : "", title: d, onclick: () => onchange(v) }, t)));
 }
 
 function selectBox(options, value, onchange) {
@@ -575,6 +607,9 @@ function renderInspector() {
 }
 function inspectorBody(box) {
   box.innerHTML = "";
+  if (isEx(openPath())) box.append(el("div", { class: "exbanner" },
+    el("div", {}, el("b", {}, "Пример"), " — только для чтения. Править можно, а при сохранении он скопируется в ваши проекты."),
+    el("button", { onclick: () => copyOpenExample(false) }, "Копировать в мои проекты")));
   if (st.mode === "board") {
     const b = curBoard(); if (!b) return;
     const p = sel.part && b.parts.find((x) => x.id === sel.part);

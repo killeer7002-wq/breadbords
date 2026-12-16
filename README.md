@@ -19,23 +19,38 @@
 кнопка «⚡ Симуляция» в редакторе. Нужные ей пакеты (numpy, pyserial) `bb.py` ставит сам при первом
 запуске в своё окружение `~/.cache/bb-breadboard`; отключить: `BB_NO_AUTO_DEPS=1`.
 
+MCP для нейросети — [mcp/README.md](mcp/README.md).
+
 ## Запуск
 
 ```bash
 cd ~/p-bit
 python3 tools/breadboard/bb.py serve --open              # редактор: http://127.0.0.1:8765
 python3 tools/breadboard/bb.py serve --dir ДРУГАЯ/ПАПКА  # своя папка проектов
+python3 tools/breadboard/bb.py examples                  # список примеров
+python3 tools/breadboard/bb.py examples --copy all       # скопировать все примеры в projects/
 
-python3 tools/breadboard/bb.py render tools/breadboard/projects/boards/pbit2.board.json -o pbit2.svg   # лист сборки
-python3 tools/breadboard/bb.py render tools/breadboard/projects/two_pbits.schematic.json              # вид схемы
-python3 tools/breadboard/bb.py render tools/breadboard/projects/two_pbits.schematic.json --instance P1  # лист макетки P1
-python3 tools/breadboard/bb.py render tools/breadboard/projects/two_pbits.schematic.json --all -o out/  # всё сразу
-python3 tools/breadboard/bb.py validate tools/breadboard/projects/pbit2.schematic.json
-python3 tools/breadboard/bb.py netlist  tools/breadboard/projects/pbit2.schematic.json --spice -o pbit2.cir
+python3 tools/breadboard/bb.py render tools/breadboard/examples/boards/pbit2.board.json -o pbit2.svg   # лист сборки
+python3 tools/breadboard/bb.py render tools/breadboard/examples/two_pbits.schematic.json              # вид схемы
+python3 tools/breadboard/bb.py render tools/breadboard/examples/two_pbits.schematic.json --instance P1  # лист макетки P1
+python3 tools/breadboard/bb.py render tools/breadboard/examples/two_pbits.schematic.json --all -o out/  # всё сразу
+python3 tools/breadboard/bb.py validate tools/breadboard/examples/pbit2.schematic.json
+python3 tools/breadboard/bb.py netlist  tools/breadboard/examples/pbit2.schematic.json --spice -o pbit2.cir
 python3 -m unittest discover -s tools/breadboard/tests
 ```
 
-## Примеры (`projects/`)
+## Свои проекты и примеры
+
+* `projects/` — **ваша** папка (её нет в git, см. `.gitignore`): редактор по умолчанию открывает и
+  сохраняет файлы здесь; создаётся сама при первом запуске. Другая папка — `serve --dir`.
+* `examples/` — примеры из репозитория. В редакторе они видны отдельным разделом «Примеры (только
+  чтение)»: их можно открывать и править, но при сохранении (или кнопкой «Копировать в мои
+  проекты») пример копируется в `projects/`. Схема уезжает в свою папку `projects/<имя>/` вместе с
+  макетками, одиночная макетка — в `boards/`; существующие файлы никогда не перезаписываются
+  (занято — `<имя>_2`, а одинаковая копия переиспользуется). «+ в схему» у макетки-примера
+  копирует её к открытой схеме. Без редактора: `bb.py examples --copy all`.
+
+### Примеры (`examples/`)
 
 | файл | что это |
 |---|---|
@@ -95,6 +110,7 @@ tools/breadboard/
 │   ├── server.py    http.server: статика + /api/*, точки расширения register_get/register_post
 │   └── cli.py
 ├── web/             index.html, app.js, style.css (без сборки и внешних библиотек)
-├── projects/        примеры: boards/*.board.json, *.schematic.json
+├── examples/        примеры (в git): boards/*.board.json, *.schematic.json
+├── projects/        ваши макетки и схемы (не в git)
 └── tests/
 ```

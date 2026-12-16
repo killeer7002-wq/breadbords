@@ -131,7 +131,9 @@ class TestRender(unittest.TestCase):
         self.assertEqual(tf.pt(100, 40), (10, 120))
 
     def test_examples(self):
-        for f in sorted((ROOT / "projects").rglob("*.json")):
+        files = sorted((ROOT / "examples").rglob("*.json"))
+        self.assertTrue(files, "нет примеров в examples/")
+        for f in files:
             if M.file_kind(M.load_json(f)) == "unknown":
                 continue  # старые файлы формата 1 и прочий JSON пропускаем
             s, b, _ = M.load_any(f)
@@ -251,6 +253,28 @@ class TestBlockShape(unittest.TestCase):
         rep = M.validate_board(pb)
         self.assertEqual(len(rep.errors), 2, rep.errors)
         self.assertTrue(any("NOPE" in w for w in rep.warnings))
+
+
+class TestExamples(unittest.TestCase):
+    def test_copy_and_readonly(self):
+        from bbkit import server as S
+        with tempfile.TemporaryDirectory() as d:
+            st = S.State(Path(d))
+            with self.assertRaises(PermissionError):
+                st.safe("@examples/two_pbits.schematic.json", write=True)
+            self.assertEqual(st.rel(st.safe("@examples/boards/pbit1.board.json")), "@examples/boards/pbit1.board.json")
+            r = S.copy_example(st, "@examples/two_pbits.schematic.json")
+            self.assertEqual(r["path"], "two_pbits/two_pbits.schematic.json")
+            s, b, _ = M.load_any(Path(d) / r["path"])
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            self.assertEqual(S.copy_example(st, "@examples/two_pbits.schematic.json")["copied"], [])  # та же копия
+            # своя правка не перезаписывается: следующая копия идёт в новую папку
+            p = Path(d) / "two_pbits/boards/pbit1.board.json"
+            p.write_text(p.read_text(encoding="utf-8").replace('"10к"', '"11к"', 1), encoding="utf-8")
+            self.assertEqual(S.copy_example(st, "@examples/two_pbits.schematic.json")["path"],
+                             "two_pbits_2/two_pbits.schematic.json")
+            self.assertIn("11к", p.read_text(encoding="utf-8"))
+            self.assertEqual(S.copy_example(st, "@examples/boards/esp32.board.json")["path"], "boards/esp32.board.json")
 
 
 if __name__ == "__main__":

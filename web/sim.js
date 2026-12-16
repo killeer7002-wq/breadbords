@@ -84,6 +84,9 @@
     body = h("div", { class: "sim-body" });
     dock.append(grip, h("div", { class: "sim-tabs" }), body);
     ($("#canvasWrap") || root).append(dock);
+    // панель лежит внутри холста: колесо и перетаскивание в ней — свои (прокрутка, выделение текста),
+    // а не масштаб и сдвиг схемы
+    for (const ev of ["wheel", "mousedown", "dblclick"]) dock.addEventListener(ev, (e) => e.stopPropagation());
     window.addEventListener("bb:select", (e) => onSelect(e.detail));
     document.addEventListener("click", onCanvasClick, true);
     new MutationObserver(() => colorNets()).observe($("#canvas") || document.body, { childList: true, subtree: false });
@@ -106,13 +109,14 @@
     if (!S.open) return;
     const tabs = $(".sim-tabs", dock);
     tabs.replaceChildren(
-      ...[["plots", "Графики"], ["params", "Параметры"], ["stand", "Виртуальный стенд"], ["term", "Терминал"]].map(([k, t]) =>
+      ...[["plots", "Графики"], ["params", "Параметры"], ["stand", "Виртуальный стенд"], ["term", "Терминал"], ["compare", "Сравнение"]].map(([k, t]) =>
         h("button", { class: "sim-tab" + (S.tab === k ? " on" : ""), onclick: () => setTab(k) }, t)),
       h("span", { class: "sim-status" + (S.error ? " sim-err" : "") }, S.busy ? "считаю…" : S.error || summaryLine()),
       h("button", { class: "sim-close", title: "Закрыть", onclick: () => setOpen(false) }, "×"));
     if (S.tab === "plots") renderPlots();
     else if (S.tab === "params") renderParams();
     else if (S.tab === "term") renderTerm();
+    else if (S.tab === "compare") renderCompare();
     else renderStand();
     if (S.tab !== "term") stopTermPoll();
   }
@@ -596,6 +600,7 @@
     recent: JSON.parse(localStorage.getItem("sim.term.recent") || "[]"),
     hist: JSON.parse(localStorage.getItem("sim.term.hist") || "[]"), hi: -1,
     withStand: localStorage.getItem("sim.term.stand") !== "0", browse: null, error: "",
+    useEnv: localStorage.getItem("sim.term.env") !== "0", project: null, env: null, envOpen: false, envMsg: "",
   };
   async function tapi(path, body) {
     if (!T.token) T.token = (await api("/api/sim/term/token")).token;
@@ -624,16 +629,20 @@
   }
   async function pollTerm() {
     stopTermPoll();
+    if (T.inflight) { T.again = true; return; }   // один запрос за раз: иначе один кусок вывода придёт дважды
+    T.inflight = true;
     try {
       const r = await tapi("/api/sim/term/read?pos=" + T.pos);
       T.running = !!r.running; T.error = "";
-      if (r.running) {
+      if (r.running && r.pos >= T.pos) {
         if (r.lost) feed("\n[… начало вывода отброшено …]\n");
         if (r.text) feed(r.text);
-        T.pos = r.pos; T.alive = r.alive; T.cwd = r.cwd; T.port = r.port;
+        T.pos = r.pos; T.alive = r.alive; T.cwd = r.cwd; T.port = r.port; T.project = r.project;
         if (r.text || !r.alive) drawTerm();
       }
     } catch (e) { T.error = e.message; }
+    T.inflight = false;
+    if (T.again) { T.again = false; return pollTerm(); }
     if (S.open && S.tab === "term") {
       if (!$(".sim-term", body)) return;
       updateTermBar();
@@ -649,7 +658,8 @@
   function updateTermBar() {
     const st = $(".sim-term-state", body); if (!st) return;
     st.className = "sim-term-state" + (T.error ? " sim-err" : "");
-    st.textContent = T.error || (T.running ? (T.alive ? `оболочка в ${T.cwd}` + (T.port ? ` · ESP32 на ${T.port}` : " · без стенда") : "оболочка завершилась") : "не запущен");
+    st.textContent = T.error || (T.running ? (T.alive ? (T.project ? `среда ${T.cwd} (копия ${T.project})` : `оболочка в ${T.cwd}`) +
+      (T.port ? ` · ESP32 на ${T.port}` : " · без стенда") : "оболочка завершилась") : "не запущен");
     $(".sim-term-in", body).disabled = !(T.running && T.alive);
   }
   function rememberDir(d) {
@@ -660,10 +670,11 @@
     const cwd = $(".sim-term-dir", body).value.trim();
     if (!cwd) { T.error = "укажите папку проекта"; updateTermBar(); return; }
     try {
-      const req = T.withStand ? Object.assign({ cwd, stand: true }, requestBody()) : { cwd, stand: false };
+      const req = T.withStand ? Object.assign({ cwd, stand: true, env: T.useEnv }, requestBody()) : { cwd, stand: false, env: T.useEnv };
       const r = await tapi("/api/sim/term/start", req);
-      rememberDir(r.cwd);
-      T.lines = [""]; T.col = 0; T.pos = 0; T.running = true; T.alive = true; T.cwd = r.cwd;
+      rememberDir(r.project || r.cwd);
+      T.lines = [""]; T.col = 0; T.pos = 0; T.running = true; T.alive = true; T.cwd = r.cwd; T.project = r.project;
+      T.env = null; if (r.project) loadEnv();
       T.error = ""; renderTerm();
       $(".sim-term-in", body)?.focus();
     } catch (e) { T.error = e.message; updateTermBar(); }
@@ -692,8 +703,10 @@
         ...b.dirs.map((d) => h("button", { onclick: () => browse(b.path.replace(/\/$/, "") + "/" + d) }, "📁 " + d))));
   }
   function renderTerm() {
-    const dir = h("input", { class: "sim-term-dir", list: "sim-term-recent", placeholder: "папка проекта, например ~/p-bit", value: T.cwd || T.recent[0] || "" });
+    const dir = h("input", { class: "sim-term-dir", list: "sim-term-recent", placeholder: "папка проекта, например ~/p-bit", value: T.project || T.cwd || T.recent[0] || "" });
     dir.addEventListener("keydown", (e) => { if (e.key === "Enter") startTerm(); });
+    const useEnv = h("input", { type: "checkbox", checked: T.useEnv });
+    useEnv.addEventListener("change", () => { T.useEnv = useEnv.checked; localStorage.setItem("sim.term.env", T.useEnv ? "1" : "0"); });
     const stand = h("input", { type: "checkbox", checked: T.withStand });
     stand.addEventListener("change", () => { T.withStand = stand.checked; localStorage.setItem("sim.term.stand", T.withStand ? "1" : "0"); });
     const inp = h("input", { class: "sim-term-in", placeholder: "команда, Enter — выполнить; ↑↓ — история; Ctrl+C — прервать", spellcheck: "false", autocomplete: "off" });
@@ -716,15 +729,121 @@
         h("span", { class: "sim-field" }, "Папка проекта"), dir,
         h("datalist", { id: "sim-term-recent" }, ...T.recent.map((d) => h("option", { value: d }))),
         h("button", { title: "Выбрать папку на этом компьютере", onclick: () => browse(dir.value.trim() || "~") }, "📁 Обзор…"),
+        h("label", { class: "sim-field", title: "Работать в копии проекта: всё, что запишут программы, останется в среде, а не в папке проекта. Связи с проектом — в его файле .mounts" }, useEnv, "в среде (копии)"),
         h("label", { class: "sim-field", title: "Запустить виртуальную ESP32 по открытой схеме; программы в терминале увидят её как USB-порт" }, stand, "со стендом по этой схеме"),
         h("button", { class: "sim-run", onclick: startTerm }, T.running ? "↻ Перезапустить" : "▶ Открыть терминал"),
         T.running ? h("button", { onclick: interrupt, title: "Прервать программу (Ctrl+C)" }, "Ctrl+C") : null,
         T.running ? h("button", { class: "danger", onclick: stopTerm }, "■ Закрыть") : null),
       h("div", { class: "sim-term-browse", hidden: true }),
-      h("div", { class: "sim-bar sim-hint" }, h("span", { class: "sim-term-state" })),
+      h("div", { class: "sim-bar sim-hint" }, h("span", { class: "sim-term-state" }),
+        h("span", { class: "sim-spacer" }),
+        T.project ? h("button", { onclick: () => { T.envOpen = !T.envOpen; renderEnv(); } }, "⇄ Связи с проектом…") : null),
+      h("div", { class: "sim-env", hidden: true }),
       out, inp));
-    renderBrowse(); drawTerm(); updateTermBar();
+    renderBrowse(); renderEnv(); drawTerm(); updateTermBar();
     pollTerm();
+  }
+
+  // ------------------------------------------------------------------ среда: связи с проектом (.mounts)
+  async function loadEnv() {
+    try { T.env = await tapi("/api/sim/env/info"); } catch (e) { T.env = null; T.envMsg = e.message; }
+    renderEnv();
+  }
+  async function envPost(path, b) {
+    try { const r = await tapi(path, b); if (r.mounts) T.env = r; T.envMsg = r.text || (r.files !== undefined ? `скопировано файлов: ${r.files} → ${r.to}` : ""); }
+    catch (e) { T.envMsg = e.message; }
+    renderEnv();
+  }
+  function renderEnv() {
+    const box = $(".sim-env", body); if (!box) return;
+    box.hidden = !(T.envOpen && T.project);
+    if (box.hidden) return;
+    if (!T.env) { box.replaceChildren(h("p", { class: "sim-hint" }, T.envMsg || "загрузка…")); loadEnv(); return; }
+    const e = T.env;
+    const kinds = { out: "среда → проект", in: "проект → среда", skip: "не копировать" };
+    const mEnv = h("input", { placeholder: "папка в среде, напр. data/sim" }), mProj = h("input", { placeholder: "куда в проекте (или абсолютный путь)" });
+    const xEnv = h("input", { placeholder: "что из среды" }), xOut = h("input", { placeholder: "куда на компьютере" });
+    box.replaceChildren(
+      h("div", { class: "sim-bar" }, h("b", {}, "Среда"), h("code", {}, e.env), "копия", h("code", {}, e.project),
+        h("span", { class: "sim-spacer" }),
+        h("button", { title: "Подтянуть в среду изменения из папки проекта (код и т. п.)", onclick: () => envPost("/api/sim/env/sync", {}) }, "↻ Обновить из проекта")),
+      h("table", { class: "sim-log" },
+        h("tr", {}, h("th", {}, "в среде"), h("th", {}, "связь"), h("th", {}, "в проекте"), h("th", {}, "")),
+        ...e.mounts.map((m) => h("tr", {}, h("td", {}, h("code", {}, m.env)), h("td", {}, kinds[m.kind]), h("td", {}, m.proj ? h("code", {}, m.proj) : ""),
+          h("td", {}, h("button", { title: "Убрать связь из .mounts", onclick: () => envPost("/api/sim/env/unmount", { env: m.env }) }, "×"))))),
+      h("div", { class: "sim-bar" }, "Зеркало (запись в среде сразу копируется в проект):", mEnv, "→", mProj,
+        h("button", { onclick: () => envPost("/api/sim/env/mount", { env: mEnv.value, proj: mProj.value }) }, "＋ связать")),
+      h("div", { class: "sim-bar" }, "Экспорт один раз:", xEnv, "→", xOut,
+        h("button", { onclick: () => envPost("/api/sim/env/export", { env: xEnv.value, out: xOut.value }) }, "⇪ скопировать")),
+      h("div", { class: "sim-bar sim-hint" }, "Связи хранятся в файле .mounts проекта и применяются при каждом импорте. В терминале: mount_dir, unmount_dir, export_dir, " +
+        "real КОМАНДА (запуск на настоящей установке; её результаты появятся в среде в папках ИМЯ@real), runs, compare_runs."),
+      ...(T.envMsg ? [h("pre", { class: "sim-env-msg" }, T.envMsg)] : []));
+  }
+
+  // ------------------------------------------------------------------ вкладка «Сравнение»: симуляция vs реальность
+  const C = { runs: null, a: localStorage.getItem("sim.cmp.a") || "", b: localStorage.getItem("sim.cmp.b") || "", res: null, filter: "", diffOnly: false, error: "" };
+  async function renderCompare() {
+    body.replaceChildren(h("p", { class: "sim-hint" }, "загрузка…"));
+    try { C.runs = (await tapi("/api/sim/env/runs")).runs; C.error = ""; }
+    catch (e) { C.runs = null; C.error = e.message; }
+    if (C.runs) {
+      const has = (p) => C.runs.some((r) => r.path === p);
+      if (!has(C.a)) C.a = C.runs.find((r) => !r.real)?.path || "";
+      if (!has(C.b)) C.b = C.runs.find((r) => r.real)?.path || C.runs.find((r) => r.path !== C.a)?.path || "";
+    }
+    drawCompare();
+    if (C.a && C.b && !C.res) doCompare();
+  }
+  async function doCompare() {
+    localStorage.setItem("sim.cmp.a", C.a); localStorage.setItem("sim.cmp.b", C.b);
+    try { C.res = await tapi(`/api/sim/env/compare?a=${encodeURIComponent(C.a)}&b=${encodeURIComponent(C.b)}`); C.error = ""; }
+    catch (e) { C.res = null; C.error = e.message; }
+    drawCompare();
+  }
+  const fmtv = (v) => typeof v === "number" ? (Number.isInteger(v) ? String(v) : v.toPrecision(5)) : v === null ? "—" : String(v);
+  function drawCompare() {
+    if (S.tab !== "compare") return;
+    if (!C.runs) {
+      body.replaceChildren(h("p", { class: "sim-hint" }, (C.error ? C.error + ". " : "") +
+        "Здесь сравниваются прогоны из среды: откройте папку проекта на вкладке «Терминал», запустите программу на симуляции, а на настоящей установке — командой real …"));
+      return;
+    }
+    const sel = (val, set) => {
+      const s = h("select", {}, ...C.runs.map((r) => h("option", { value: r.path }, `${r.real ? "● реальность" : "○ симуляция"} · ${r.path}${r.title ? " · " + r.title : ""}`)));
+      s.value = val; s.addEventListener("change", () => { set(s.value); C.res = null; doCompare(); }); return s;
+    };
+    const filt = h("input", { placeholder: "фильтр, напр. VT или tau", value: C.filter });
+    filt.addEventListener("input", () => { C.filter = filt.value; drawTable(); });
+    const only = h("input", { type: "checkbox", checked: C.diffOnly });
+    only.addEventListener("change", () => { C.diffOnly = only.checked; drawTable(); });
+    const tbl = h("div", { class: "sim-cmp-table" }), figs = h("div", { class: "sim-cmp-figs" });
+    function drawTable() {
+      if (!C.res) { tbl.replaceChildren(C.error ? h("p", { class: "sim-err" }, C.error) : ""); return; }
+      const f = C.filter.toLowerCase();
+      const rows = (C.res.rows || []).filter((r) => (!f || (r.file + ":" + r.key).toLowerCase().includes(f)) && (!C.diffOnly || JSON.stringify(r.a) !== JSON.stringify(r.b)));
+      tbl.replaceChildren(h("table", { class: "sim-log sim-cmp" },
+        h("tr", {}, h("th", {}, "величина"), h("th", {}, "А"), h("th", {}, "Б"), h("th", {}, "Б − А"), h("th", {}, "%")),
+        ...rows.map((r) => {
+          const big = r.rel !== undefined && r.rel !== null && Math.abs(r.rel) > 0.1;
+          return h("tr", { class: big ? "sim-cmp-big" : "" }, h("td", {}, h("small", {}, r.file.replace(/\.json$/, "") + " "), r.key),
+            h("td", {}, fmtv(r.a)), h("td", {}, fmtv(r.b)), h("td", {}, r.diff !== undefined ? fmtv(r.diff) : ""),
+            h("td", {}, r.rel !== undefined && r.rel !== null ? (r.rel * 100).toFixed(1) : ""));
+        })),
+        ...(rows.length ? [] : [h("p", { class: "sim-hint" }, "нет общих величин")]));
+    }
+    drawTable();
+    if (C.res?.figs?.length) {
+      const src = (run, f) => `/api/sim/env/file?path=${encodeURIComponent(run + "/" + f)}&t=${T.token}`;
+      figs.replaceChildren(...C.res.figs.map((f) => h("div", { class: "sim-cmp-fig" }, h("div", { class: "sim-hint" }, f),
+        h("div", { class: "sim-cmp-pair" }, h("img", { src: src(C.res.a, f), loading: "lazy", title: "А: " + C.res.a }), h("img", { src: src(C.res.b, f), loading: "lazy", title: "Б: " + C.res.b })))));
+    }
+    body.replaceChildren(h("div", { class: "sim-compare" },
+      h("div", { class: "sim-bar" }, "А", sel(C.a, (v) => (C.a = v)), "Б", sel(C.b, (v) => (C.b = v)),
+        h("button", { title: "Поменять местами", onclick: () => { [C.a, C.b] = [C.b, C.a]; C.res = null; doCompare(); } }, "⇄"),
+        h("button", { onclick: renderCompare, title: "Перечитать список прогонов" }, "↻")),
+      h("div", { class: "sim-bar" }, filt, h("label", { class: "sim-field" }, only, "только различия"),
+        C.res ? h("span", { class: "sim-hint" }, `общих величин ${C.res.rows.length}` + (C.res.figs.length ? ` · графиков ${C.res.figs.length}` : "")) : null),
+      tbl, figs));
   }
 
   // ------------------------------------------------------------------ старт

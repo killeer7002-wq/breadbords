@@ -202,7 +202,7 @@ async function renderCanvas() {
   const seq = ++renderSeq;
   let res;
   try {
-    if (st.mode === "board") res = await api("/api/render", { mode: "board", board: curBoard() });
+    if (st.mode === "board") res = await api("/api/render", { mode: "board", board: curBoard(), rotation: boardRot() });
     else if (st.schematic) res = await api("/api/render", { mode: "schematic", schematic: st.schematic, boards: st.boards, interactive: true });
     else res = { svg: '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="160" viewBox="0 0 420 160"><text x="210" y="80" text-anchor="middle" fill="#888" font-size="14">Откройте схему или макетку слева</text></svg>', report: { errors: [], warnings: [] } };
   } catch (e) { setReport({ errors: ["сервер: " + e.message], warnings: [] }); return; }
@@ -306,7 +306,10 @@ function renderLeft() {
       const isOpen = f.kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
       const li = el("li", { class: (isOpen ? "sel" : "") + (isEx(f.path) ? " example" : ""), title: f.path, onclick: () => openFile(f.path) },
         el("span", { class: "fname" }, isEx(f.path) ? f.path.slice(EX.length) : f.path), el("span", { class: "muted" }, f.title));
-      if (f.kind === "board" && st.schematic) li.append(el("button", { class: "mini", title: isEx(f.path) ? "скопировать пример в мои проекты и добавить экземпляр в схему" : "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
+      const acts = el("span", { class: "acts" });
+      if (f.kind === "board" && st.schematic) acts.append(el("button", { class: "mini", title: isEx(f.path) ? "скопировать пример в мои проекты и добавить экземпляр в схему" : "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
+      if (!isEx(f.path)) acts.append(el("button", { class: "mini", title: "переименовать или перенести в другую папку (ссылки в схемах обновятся)", onclick: (e) => { e.stopPropagation(); renameFile(f.path, f.kind); } }, "✎"));
+      if (acts.childNodes.length) li.append(acts);
       fl.append(li);
     }
   }
@@ -369,6 +372,41 @@ async function copyOpenExample(ask = true) {
   $("#savedAs").textContent = "скопировано в " + r.path;
   return true;
 }
+// переименование / перенос файла; сервер сам обновляет ссылки на макетку во всех схемах
+async function renameFile(path, kind) {
+  if (isEx(path)) return;
+  if (st.dirty.size) {
+    if (!confirm("Есть несохранённые изменения. Сохранить их и переименовать файл?")) return;
+    await saveAll(); if (st.dirty.size) return;
+  }
+  const suf = kind === "board" ? ".board.json" : kind === "schematic" ? ".schematic.json" : ".json";
+  const cur = path.endsWith(suf) ? path.slice(0, -suf.length) : path;
+  let to = prompt(`Новое имя (можно с папкой, например boards/${cur.split("/").pop()}).\nОкончание ${suf} добавится само.`, cur);
+  if (to === null) return;
+  to = to.trim().replace(/^\/+|\/+$/g, "");
+  if (!to || to === cur || to === path) return;
+  let r;
+  try { r = await api("/api/rename", { from: path, to }); } catch (e) { alert("Не переименовалось: " + e.message); return; }
+  // открытое в редакторе — на новое имя
+  undoStack = []; redoStack = [];
+  if (st.schematic && st.schPath) {
+    const wasRef = st.mode === "board" ? boardFilePath(st.ref) : null;
+    const schPath = st.schPath === path ? r.path : st.schPath;
+    try {
+      const o = await api("/api/file?path=" + encodeURIComponent(schPath));
+      st.schematic = o.data; st.schPath = o.path; st.boards = o.boards;
+      if (st.mode === "board") {
+        const full = wasRef === path ? r.path : wasRef;
+        st.ref = relPath(dirname(st.schPath), full);
+        if (!st.boards[st.ref]) backToSchematic();
+      }
+    } catch (e) { alert("Переименовано, но схема не перечиталась: " + e.message); }
+  } else if (st.mode === "board" && st.ref === path) {
+    st.boards = { [r.path]: st.boards[path] }; st.ref = r.path;
+  }
+  persist(); await loadFiles(); refresh();
+  $("#savedAs").textContent = `переименовано в ${r.path}` + (r.updated?.length ? ` · обновлены ссылки в схемах: ${r.updated.length}` : "");
+}
 async function addInstance(filePath) {
   if (isEx(st.schPath) && !(await copyOpenExample())) return;
   if (isEx(filePath)) {
@@ -383,13 +421,22 @@ async function addInstance(filePath) {
   const b = st.boards[ref];
   const base = (b.id || "B").replace(/[^A-Za-zА-Яа-я]/g, "").slice(0, 3).toUpperCase() || "B";
   const id = nextId(base, st.schematic.instances.map((i) => i.id));
-  changeSch(() => st.schematic.instances.push({ id, board: ref, position: freeSpot(), rotation: 0, view: "full" }));
+  changeSch(() => st.schematic.instances.push({ id, board: ref, position: freeSpot(), rotation: b.orientation || 0, view: "full" }));
   select({ inst: id }); setTimeout(fit, 150);
 }
 function freeSpot() {
   let x = 0;
   for (const s of $("#canvas").querySelectorAll(".inst-bg")) { const b = s.getBBox(); x = Math.max(x, b.x + b.width + 160); }
   return [Math.round(x / 9) * 9, 0];
+}
+// поворот макетки в редакторе: как у экземпляра, из которого её открыли, иначе — её ориентация
+function fromInstance() { const i = st.fromInst && st.schematic && inst(st.fromInst); return i && i.board === st.ref ? i : null; }
+function boardRot() { const i = fromInstance(); return i ? i.rotation || 0 : baseBoard()?.orientation || 0; }
+function rotateBoard(delta) {
+  const b = baseBoard(); if (!b) return;
+  const r = (boardRot() + delta + 360) % 360, i = fromInstance();
+  change(() => { if (r) b.orientation = r; else delete b.orientation; if (i) i.rotation = r; }, { ref: st.ref, sch: !!i });
+  setTimeout(fit, 150);
 }
 function openBoard(ref, variant = null, fromInst = null) {
   if (!st.boards[ref]) return alert("Нет файла макетки " + ref);
@@ -792,6 +839,15 @@ function inspectBoard(box, b) {
     field("рядов", inp(b.rows, (v) => changeBoard(() => (b.rows = Math.max(2, Math.min(200, v | 0)))), { type: "number", min: 2, max: 200 })),
     field("шины ±", inp(b.rails !== false, (v) => changeBoard(() => (b.rails = v)), { type: "checkbox" })),
     field("шины разрезаны", inp(!!b.split_rails, (v) => changeBoard(() => (b.split_rails = v)), { type: "checkbox" }))));
+  box.append(el("div", { class: "grid" }, field("ориентация", el("div", { class: "row" },
+      el("button", { title: "повернуть против часовой", onclick: () => rotateBoard(270) }, "⟲ 90°"),
+      el("button", { title: "повернуть по часовой", onclick: () => rotateBoard(90) }, "⟳ 90°"),
+      el("span", { class: "muted" }, `${boardRot()}°`)))));
+  {
+    const i = fromInstance(), o = baseBoard()?.orientation || 0;
+    box.append(el("p", { class: "muted small" }, "Ориентация сохраняется в макетке: так она стоит в редакторе и у новых экземпляров на схеме." +
+      (i ? ` Открыта из ${i.id} — поворот меняет и его.` + (o !== (i.rotation || 0) ? ` Сейчас у макетки ${o}°, у ${i.id} ${i.rotation || 0}°.` : "") : "")));
+  }
   box.append(el("label", { class: "muted" }, "подзаголовок листа"), textarea(b.description, (v) => changeBoard(() => (b.description = v)), { style: "min-height:34px" }));
   blockSection(box, b);
 
@@ -1049,7 +1105,9 @@ function onHole(hole) {
     else if (t.kind === "transistor") p.pins = Object.fromEntries(t.pinNames.map((n, i) => [n, t.picked[i]]));
     else p.pins = t.picked.slice();
   });
-  if (!t.existing) startPlace(b, t.kind);  // можно сразу ставить следующую такую же
+  // гибкие детали можно ставить подряд; микросхему, ESP32 и метку — по одной (иначе лишний клик плодит копии)
+  if (!t.existing && !["dip", "esp32", "tag"].includes(t.kind)) startPlace(b, t.kind);
+  else if (!t.existing) { setTool({ type: "select" }); select({ part: t.id }); }
   else { setTool({ type: "select" }); select({ part: t.existing }); }
 }
 function onPort(ep) {

@@ -696,13 +696,16 @@ def render_board_sheet(board: dict, panels="classic", rotation: int = 0) -> str:
     return _wrap(sheet_w, bottom + 30, "\n".join(svg.out))
 
 
-def render_board_interactive(board: dict, hole_net=None) -> str:
-    """Одна макетка для редактора (экземпляр = id макетки)."""
+def render_board_interactive(board: dict, hole_net=None, rotation=None) -> str:
+    """Одна макетка для редактора (экземпляр = id макетки); rotation по умолчанию — board["orientation"]."""
     w, h = board_size(board)
+    rot = int(board.get("orientation", 0) or 0) if rotation is None else int(rotation)
+    tf = Tf(w, h, rot, 0, 0)
     svg = Svg()
-    draw_board(svg, board, Tf(w, h, 0, 0, 0), interactive=True, inst=board.get("id", "B"),
+    draw_board(svg, board, tf, interactive=True, inst=board.get("id", "B"),
                hole_net=hole_net, title=board.get("title") or board.get("id"))
-    return _wrap(w + 240, h + 60, "\n".join(svg.out), -120, -40, bg="#f6f7f9")
+    gw, gh = tf.size
+    return _wrap(gw + 240, gh + 60, "\n".join(svg.out), -120, -40, bg="#f6f7f9")
 
 
 def instance_tf(inst: dict, board: dict, peers: dict) -> Tf:

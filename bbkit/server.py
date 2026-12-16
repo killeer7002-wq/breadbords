@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import shutil
 import threading
 import webbrowser
@@ -123,6 +124,85 @@ def copy_example(state: "State", rel: str, to_dir: str = "") -> dict:
             shutil.copyfile(f, d)
             copied.append(d.relative_to(state.dir).as_posix())
     return {"path": main.relative_to(state.dir).as_posix(), "copied": copied, "kind": kind}
+
+
+def _suffix(name: str) -> str:
+    for suf in (".board.json", ".schematic.json", ".json"):
+        if name.endswith(suf):
+            return suf
+    return ""
+
+
+def _relref(from_dir: Path, target: Path) -> str:
+    return Path(os.path.relpath(target, from_dir)).as_posix()
+
+
+def rename_file(state: "State", frm: str, to: str) -> dict:
+    """Переименовывает (или переносит) макетку/схему в папке проектов.
+    Ссылки на макетку во всех схемах папки проектов обновляются; у перенесённой
+    схемы пересчитываются её собственные относительные ссылки. Ничего не перезаписывает."""
+    frm, to = str(frm).strip(), str(to).strip().strip("/")
+    if not frm or not to:
+        raise ValueError("не задано имя файла")
+    if is_example(frm) or is_example(to):
+        raise PermissionError("примеры переименовать нельзя — сначала скопируйте в свои проекты")
+    src = state.safe(frm, write=True)
+    if not src.is_file():
+        raise ValueError(f"нет такого файла: {frm}")
+    suf = _suffix(src.name)
+    if suf and not to.endswith(".json"):
+        to += suf
+    elif not to.endswith(".json"):
+        to += ".json"
+    dst = state.safe(to, write=True)
+    if dst == src:
+        return {"path": state.rel(src), "kind": "", "updated": [], "moved": False}
+    if dst.exists():
+        raise ValueError(f"файл уже есть: {state.rel(dst)}")
+    data = json.loads(src.read_text(encoding="utf-8"))
+    kind = M.file_kind(data)
+    if kind not in ("board", "schematic"):
+        raise M.ProjectError("переименовывать можно только макетку или схему")
+    updated = []
+
+    def write(p: Path, d: dict):
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        tmp.replace(p)
+
+    with state.lock:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "schematic" and dst.parent != src.parent:
+            # относительные ссылки на макетки — от новой папки схемы
+            for i in data.get("instances", []) or []:
+                ref = i.get("board")
+                if isinstance(ref, str) and ref != "_self":
+                    i["board"] = _relref(dst.parent, (src.parent / ref).resolve())
+            write(dst, data)
+            src.unlink()
+        else:
+            src.rename(dst)
+        if kind == "board":
+            for sp in sorted(state.dir.rglob("*.json")):
+                if sp.name.endswith(".tmp") or not sp.is_file():
+                    continue
+                try:
+                    sd = json.loads(sp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if M.file_kind(sd) != "schematic":
+                    continue
+                changed = False
+                for i in sd.get("instances", []) or []:
+                    ref = i.get("board")
+                    if isinstance(ref, str) and ref != "_self" and (sp.parent / ref).resolve() == src:
+                        i["board"] = _relref(sp.parent, dst)
+                        changed = True
+                if changed:
+                    write(sp, sd)
+                    updated.append(state.rel(sp))
+    return {"path": state.rel(dst), "from": frm, "kind": kind,
+            "updated": updated, "moved": dst.parent != src.parent}
 
 
 def _ctx(body: dict):
@@ -261,6 +341,8 @@ def make_handler(state: State):
                     return self._send(200, M.to_spice(s, boards).encode("utf-8"), "text/plain; charset=utf-8")
                 if u.path == "/api/file":
                     return self._json(self._save(body))
+                if u.path == "/api/rename":
+                    return self._json(rename_file(state, body.get("from", ""), body.get("to", "")))
                 if u.path == "/api/examples/copy":
                     return self._json(copy_example(state, str(body.get("path", "")), str(body.get("dir", ""))))
                 if u.path == "/api/dir":
@@ -304,11 +386,11 @@ def make_handler(state: State):
                 b = M.normalize_board(body["board"])
                 s, boards = M.single_board_schematic(b)
                 rep = M.validate_schematic(s, boards)
+                rot = int(body.get("rotation", b.get("orientation", 0)) or 0)
                 if mode == "sheet":
-                    svg = R.render_board_sheet(b, panels=body.get("panels", "classic"),
-                                               rotation=int(body.get("rotation", 0)))
+                    svg = R.render_board_sheet(b, panels=body.get("panels", "classic"), rotation=rot)
                 else:
-                    svg = R.render_board_interactive(b, M.netlist(s, boards)["hole_net"])
+                    svg = R.render_board_interactive(b, M.netlist(s, boards)["hole_net"], rotation=rot)
                 return self._json({"svg": svg, "report": rep.as_dict()})
             s, boards = _ctx(body)
             rep = M.validate_schematic(s, boards)

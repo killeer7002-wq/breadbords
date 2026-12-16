@@ -101,10 +101,16 @@ class TestMcp(unittest.TestCase):
         m = c.ok("bb_board_map", path="boards/amp")
         self.assertIn("@OUT(g,out,упр)", m)
 
+        c.ok("bb_update_board", path="boards/amp", set={"orientation": 90})
+        err, _ = c.call("bb_update_board", path="boards/amp", set={"orientation": 45})
+        self.assertTrue(err)
         c.ok("bb_create_schematic", path="demo", name="демо")
         c.ok("bb_add_instance", path="demo", id="A1", board="boards/amp.board.json")
-        c.ok("bb_add_instance", path="demo", id="A2", board="boards/amp", view="block")
+        c.ok("bb_add_instance", path="demo", id="A2", board="boards/amp", view="block", rotation=0)
         c.ok("bb_add_instance", path="demo", id="ESP", board="boards/esp32")
+        insts = {i["id"]: i for i in c.ok("bb_get", path="demo")["data"]["instances"]}
+        self.assertEqual(insts["A1"]["rotation"], 90)   # из orientation макетки
+        self.assertEqual(insts["A2"]["rotation"], 0)    # явно задан
         c.ok("bb_connect", path="demo", **{"from": "A1.OUT", "to": "ESP.IO34"})
         c.ok("bb_connect", path="demo", **{"from": "A1.GND", "to": "ESP.GND"})
         c.ok("bb_connect", path="demo", **{"from": "A2.OUT", "to": "ESP.IO35"})
@@ -218,6 +224,16 @@ class TestMcp(unittest.TestCase):
         r = c.ok("bb_copy_example", path="@examples/two_pbits.schematic.json")
         self.assertTrue((self.dir / r["path"]).is_file())
         self.assertTrue(c.ok("bb_validate", path=r["path"])["ok"])
+
+    def test_rename(self):
+        c = self.c
+        r = c.ok("bb_rename", **{"from": "boards/pbit1", "to": "boards/pbit_one"})
+        self.assertTrue((self.dir / "boards" / "pbit_one.board.json").is_file())
+        self.assertFalse((self.dir / "boards" / "pbit1.board.json").exists())
+        self.assertTrue(r["updated"])
+        self.assertTrue(c.ok("bb_validate", path="two_pbits.schematic.json")["ok"])
+        err, _ = c.call("bb_rename", **{"from": "boards/esp32", "to": "boards/pbit2"})
+        self.assertTrue(err)
 
     def test_existing_examples_and_paths(self):
         c = self.c

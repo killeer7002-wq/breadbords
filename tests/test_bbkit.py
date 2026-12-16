@@ -277,6 +277,55 @@ class TestExamples(unittest.TestCase):
             self.assertEqual(S.copy_example(st, "@examples/boards/esp32.board.json")["path"], "boards/esp32.board.json")
 
 
+class TestRename(unittest.TestCase):
+    def test_rename_board_and_schematic(self):
+        import json
+        from bbkit import server as S
+        with tempfile.TemporaryDirectory() as d:
+            st = S.State(Path(d))
+            S.copy_example(st, "@examples/two_pbits.schematic.json")
+            sp = Path(d) / "two_pbits/two_pbits.schematic.json"
+            # макетка: имя меняется, ссылки в схеме — следом
+            r = S.rename_file(st, "two_pbits/boards/pbit1.board.json", "two_pbits/boards/pbit_one")
+            self.assertEqual(r["path"], "two_pbits/boards/pbit_one.board.json")
+            self.assertEqual(r["updated"], ["two_pbits/two_pbits.schematic.json"])
+            refs = {i["board"] for i in json.loads(sp.read_text(encoding="utf-8"))["instances"]}
+            self.assertIn("boards/pbit_one.board.json", refs)
+            self.assertNotIn("boards/pbit1.board.json", refs)
+            s, b, _ = M.load_any(sp)
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            # схема в другую папку: её относительные ссылки пересчитываются
+            r = S.rename_file(st, "two_pbits/two_pbits.schematic.json", "other/main")
+            self.assertEqual(r["path"], "other/main.schematic.json")
+            s, b, _ = M.load_any(Path(d) / r["path"])
+            self.assertEqual(len(b), 2)
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            self.assertIn("../two_pbits/boards/pbit_one.board.json", {i["board"] for i in s["instances"]})
+            # не перезаписывает, примеры не трогает
+            S.copy_example(st, "@examples/boards/esp32.board.json")
+            with self.assertRaises(ValueError):
+                S.rename_file(st, "boards/esp32.board.json", "two_pbits/boards/esp32")
+            with self.assertRaises(PermissionError):
+                S.rename_file(st, "@examples/boards/pbit1.board.json", "x")
+
+
+class TestOrientation(unittest.TestCase):
+    def test_orientation(self):
+        from bbkit import render as R
+        b = M.normalize_board(M.load_json(ROOT / "examples/boards/pbit1.board.json"))
+        s, bs = M.single_board_schematic(b)
+        self.assertFalse(any("ориентация" in e for e in M.validate_schematic(s, bs).errors))
+        import re
+        size = lambda svg: tuple(float(x) for x in re.search(r'viewBox="[-\d.]+ [-\d.]+ ([\d.]+) ([\d.]+)"', svg).groups())
+        w0, h0 = size(R.render_board_interactive(b))
+        w1, h1 = size(R.render_board_interactive({**b, "orientation": 90}))
+        self.assertAlmostEqual(w0 - 240, h1 - 60, delta=1)
+        self.assertAlmostEqual(w1 - 240, h0 - 60, delta=1)
+        self.assertEqual(size(R.render_board_interactive({**b, "orientation": 90}, rotation=0)), (w0, h0))
+        s, bs = M.single_board_schematic({**b, "orientation": 45})
+        self.assertTrue(any("ориентация" in e for e in M.validate_schematic(s, bs).errors))
+
+
 class TestWideEsp(unittest.TestCase):
     def test_wide_preset(self):
         p = {"id": "E", "kind": "esp32", "preset": "esp32_devkit_30w", "pin1": "b3"}

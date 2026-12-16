@@ -89,6 +89,61 @@ def _utf8_tail(b: bytes) -> int:
     return 0
 
 
+UPLOAD_SHIM = r'''#!{python}
+# Подложено редактором макеток (bbkit/sim/term.py) только в терминал симуляции: виртуальную ESP32
+# не прошивают — она сама выполняет прошивку bench. Сборка идёт как обычно (ошибки компиляции видны),
+# загрузка пропускается и считается успешной.
+import os, shutil, subprocess, sys
+name = os.path.basename(sys.argv[0])
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.abspath(p or ".") != here)
+real = shutil.which(name, path=path)
+args = sys.argv[1:]
+MSG = ("[симуляция] загрузка в виртуальную ESP32 не нужна: она уже выполняет прошивку bench "
+       "(те же команды). Шить настоящую плату — из терминала «Настоящая установка».")
+if name in ("pio", "platformio"):
+    out, skipped, i = [], False, 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-t", "--target") and i + 1 < len(args) and args[i + 1] in ("upload", "uploadfs", "uploadfsota", "program"):
+            skipped, i = True, i + 2
+            continue
+        if a.startswith("--target=") and a.split("=", 1)[1] in ("upload", "uploadfs", "program"):
+            skipped, i = True, i + 1
+            continue
+        out.append(a)
+        i += 1
+    if not skipped:
+        sys.exit(subprocess.call([real] + args) if real else 127)
+    code = subprocess.call([real] + out) if real else 0
+    if code == 0:
+        envs = [out[j + 1] for j, a in enumerate(out[:-1]) if a in ("-e", "--environment")]
+        if envs and any(e != "bench" for e in envs):
+            print(f"[симуляция] внимание: виртуальная ESP32 умеет только прошивку bench, а собрано {', '.join(envs)}")
+        print(MSG)
+    sys.exit(code)
+# esptool: write_flash / write-flash — пропустить, остальное (chip_id и т. п.) — отказ с пояснением
+if any(a.replace("-", "_") in ("write_flash", "erase_flash", "erase_region") for a in args):
+    print(MSG)
+    sys.exit(0)
+print("[симуляция] esptool не работает с виртуальной ESP32 (это не загрузчик ESP32). " + MSG.split(". ", 1)[1])
+sys.exit(1)
+'''
+
+
+def sim_bin() -> str:
+    """Обёртки pio/platformio/esptool для терминала симуляции."""
+    d = Path(shim_dir()) / "simbin"
+    d.mkdir(exist_ok=True)
+    text = UPLOAD_SHIM.replace("{python}", sys.executable)
+    for name in ("pio", "platformio", "esptool", "esptool.py"):
+        f = d / name
+        if not f.exists() or f.read_text() != text:
+            f.write_text(text)
+            f.chmod(0o755)
+    return str(d)
+
+
 def _take_tty():
     """В дочернем процессе после setsid: сделать pty управляющим терминалом — тогда Ctrl+C (\\x03)
     доходит до программы на переднем плане, как в обычном терминале."""
@@ -144,6 +199,10 @@ def shell_env(port: str | None, cwd: str, ws=None, real: bool = False) -> dict:
         env["PS1"] = r"[настоящая] \W$ "
     else:
         env["PS1"] = (r"[симуляция" + (" + стенд" if port else "") + r"] \W$ ") if ws is not None else r"[стенд-сим] \W$ "
+    sb = str(Path(shim_dir()) / "simbin")
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != sb)
+    if port:                     # pio upload / esptool в симуляции: собрать, но не шить виртуальную ESP32
+        env["PATH"] = sim_bin() + os.pathsep + env["PATH"]
     env.pop("PROMPT_COMMAND", None)
     return env
 

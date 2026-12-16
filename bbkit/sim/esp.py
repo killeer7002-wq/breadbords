@@ -56,9 +56,29 @@ class VirtualESP32:
     def __init__(self, circuit: Circuit, esp_key: str | None = None, pins: dict | None = None,
                  idle: str | float = "wall", log_len: int = 500, pins_header: str | None = None):
         self.c = circuit
-        self.esp: ESP32 | None = circuit.esp(esp_key)
-        if self.esp is None:
-            raise FirmwareError("в схеме нет ESP32 (деталь esp32 или модуль esp32_devkit_*)")
+        if esp_key:
+            self.esp: ESP32 | None = circuit.esp(esp_key)
+            if self.esp is None:
+                raise FirmwareError(f"нет ESP32 «{esp_key}»; есть: {', '.join(e.key for e in circuit.esps()) or 'никакой'}")
+        else:
+            # несколько ESP32 (лишние экземпляры, запасные платы) — берём ту, у которой выводы прошивки
+            # действительно подключены к схеме
+            cands = circuit.esps()
+            if not cands:
+                raise FirmwareError("в схеме нет ESP32 (деталь esp32 или модуль esp32_devkit_*)")
+
+            def fw_pins(e):
+                q = {k: int(e.params.get(f"fw_{k}", v)) for k, v in DEFAULT_PINS.items()}
+                if pins_header:
+                    q = read_pins(pins_header, q)
+                q = pins or q
+                return [f"IO{q[k]}" for k in ("dac_a", "dac_b", "out_a", "out_b")]
+            self.esp = max(cands, key=lambda e: circuit.esp_score(e, fw_pins(e)))
+            if len(cands) > 1:
+                w = (f"в схеме {len(cands)} ESP32, прошивка работает на {self.esp.key}; остальные "
+                     f"({', '.join(e.key for e in cands if e is not self.esp)}) — лишние?")
+                if w not in circuit.warnings:
+                    circuit.warnings.append(w)
         self.p = self.esp.params
         base = {k: int(self.p.get(f"fw_{k}", v)) for k, v in DEFAULT_PINS.items()}
         if pins_header:
@@ -69,7 +89,8 @@ class VirtualESP32:
         self.out_pin = {"a": f"IO{self.pins['out_a']}", "b": f"IO{self.pins['out_b']}"}
         for ch, pin in list(self.dac_pin.items()) + list(self.out_pin.items()):
             if pin not in pn:
-                raise FirmwareError(f"у ESP32 нет вывода {pin}")
+                raise FirmwareError(f"у ESP32 {self.esp.key} нет вывода {pin} (номера выводов прошивки — "
+                                    "параметры fw_* у ESP32 на вкладке «Параметры»)")
         eng = circuit.engine
         self.gnd = eng.node_index(self.esp.gnd_net)
         self.out_idx = [eng.node_index(pn[self.out_pin["a"]]), eng.node_index(pn[self.out_pin["b"]])]

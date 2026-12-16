@@ -201,6 +201,7 @@ class Transistor(Element):
             b.drive(be_k, be_a, "rtn", gate=(self.dev_be, {0}), amp=p["rtn_uA"] * 1e-6,
                     rate=p["rtn_rate_khz"] * 1e3)
         self.npn = npn
+        self.be_nets = (pn["B"], pn["E"])
 
     def probes(self, ctx):
         pn = {k.upper(): v for k, v in self.pins}
@@ -240,8 +241,9 @@ class OpAmp(Element):
         gm = A0 / RP_OPAMP
         Cp = gm / (2 * math.pi * p["gbw_mhz"] * 1e6)
         Is = p["sr_v_us"] * 1e6 * Cp
-        vcc = b.node(pn.get(str(lay["vcc"]), "0"))
-        vee = b.node(pn.get(str(lay["vee"]), "0"))
+        self.vcc_net, self.vee_net = pn.get(str(lay["vcc"]), "0"), pn.get(str(lay["vee"]), "0")
+        vcc = b.node(self.vcc_net)
+        vee = b.node(self.vee_net)
         self.channels = []
         from .engine import Stamp
         for ci, (po, pm, pp) in enumerate(lay["ch"]):
@@ -418,6 +420,7 @@ class Circuit:
         for part in parts:
             for _, net in _pins(part):
                 use[net] = use.get(net, 0) + 1
+        self.net_use = use
         ctx = {"proj": self.proj, "node": self.b.node, "net_use": use}
         for part in parts:
             el = self._make(part)
@@ -456,14 +459,53 @@ class Circuit:
         return cls(part, params)
 
     # --- удобства
+    def esps(self) -> list:
+        return [el for el in self.elements.values() if isinstance(el, ESP32)]
+
     def esp(self, key: str | None = None) -> ESP32 | None:
         for k, el in self.elements.items():
-            if isinstance(el, ESP32) and (key is None or k == key or el.part.get("inst") == key):
+            if isinstance(el, ESP32) and (key is None or k == key or el.part.get("inst") == key
+                                          or el.part.get("id") == key):
                 return el
         return None
 
+    def esp_score(self, el, pins: list[str]) -> tuple:
+        """Насколько эта ESP32 похожа на рабочую: сколько выводов прошивки у неё есть (стоит на макетке
+        целиком), сколько из них подключено к другим деталям, сколько выводов вообще."""
+        pn = dict(el.pins)
+        return (sum(1 for p in pins if p in pn),
+                sum(1 for p in pins if p in pn and self.net_use.get(pn[p], 0) > 1), len(pn))
+
     def dc(self):
         self.engine.dc()
+        self.check_power()
+
+    def check_power(self):
+        """После рабочей точки: ОУ без питания или с перепутанной полярностью — частая ошибка в схеме,
+        а симуляция с ней «работает», только не как настоящая макетка."""
+        for el in self.elements.values():
+            if not isinstance(el, OpAmp) or not hasattr(el, "vcc_net"):
+                continue
+            try:
+                v = self.engine.voltage(el.vcc_net) - self.engine.voltage(el.vee_net)
+            except Exception:  # noqa: BLE001
+                continue
+            if v < 2.5:
+                why = "перепутана полярность питания" if v < -0.5 else "питание не подключено"
+                w = (f"{el.key}: на питании ОУ {v:+.2f} В ({el.vcc_net} − {el.vee_net}) — {why}?")
+                if w not in self.warnings:
+                    self.warnings.append(w)
+        for el in self.elements.values():     # источник шума p-бита: переход Э–Б должен быть в пробое
+            if not isinstance(el, Transistor) or not el.params.get("noise_uV") or not hasattr(el, "be_nets"):
+                continue
+            nb, ne = el.be_nets
+            veb = (self.engine.voltage(ne) - self.engine.voltage(nb)) * (1 if el.npn else -1)
+            bv = el.params["bv_ebo"]
+            if veb < 0.97 * bv:
+                w = (f"{el.key}: переход Э–Б не в лавинном пробое (Uэб = {veb:+.2f} В, нужно ≈{bv:g} В) — "
+                     "шума нет, бит не будет переключаться. Проверьте питание (V9, полярность источника).")
+                if w not in self.warnings:
+                    self.warnings.append(w)
 
     def run_record(self, t: float, every: int = 1):
         """Досчитать t секунд, записав все узлы. Возвращает (время, V)."""

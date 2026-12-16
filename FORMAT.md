@@ -80,6 +80,12 @@
 * `label_side`: `left` / `right` — куда вынести подпись; по умолчанию к центральной канавке,
   у столбцов a, b, i, j — наружу; выходы на шинах подписываются снаружи макетки.
 
+### Ориентация (`orientation`)
+
+`"orientation": 0 | 90 | 180 | 270` — поворот макетки по часовой (необязательно, по умолчанию 0).
+Так макетка стоит в редакторе макетки и на листе сборки, и такой `rotation` получают новые
+экземпляры на схеме. У уже стоящих экземпляров действует их собственный `rotation`.
+
 ### Блок на схеме (`block`)
 
 Как макетка выглядит на схеме в видах «свёрнутая» и «упрощённая». Всё необязательно:
@@ -182,7 +188,7 @@ M.link_ends(link), M.is_multi(link), M.peer_labels(s), M.copy_instance(s, iid)  
 
 Сервер (`bbkit/server.py`): `GET /api/library`, `GET /api/files`, `GET /api/file?path=`,
 `POST /api/file {path, data}` (пути `@examples/…` — примеры, только чтение),
-`POST /api/examples/copy {path, dir?}` (копия примера в папку проектов, без перезаписи), `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}`,
+`POST /api/examples/copy {path, dir?}` (копия примера в папку проектов, без перезаписи), `POST /api/rename {from, to}` (переименование/перенос файла без перезаписи; ссылки `instance.board` во всех схемах обновляются, ответ `{path, kind, updated: [схемы]}`), `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}`,
 `POST /api/netlist`, `POST /api/spice`, `POST /api/validate` (тело `{schematic, boards}` или `{board}`).
 Свои адреса: `server.register_get(prefix, fn)` / `server.register_post(prefix, fn)`.
 CLI: `cli.build_parser()` возвращает argparse-парсер, к нему можно добавить подкоманды.

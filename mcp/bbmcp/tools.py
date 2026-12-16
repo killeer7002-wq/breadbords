@@ -355,6 +355,13 @@ def drop_endpoints(s: dict, pred) -> int:
     return n
 
 
+def rot_of(a: dict, board: dict) -> int:
+    """Поворот для картинки: явный rotation или orientation макетки."""
+    if a.get("rotation") is not None:
+        return int(a["rotation"])
+    return int(board.get("orientation", 0) or 0)
+
+
 def link_ends(l: dict) -> list[str]:
     if hasattr(M, "link_ends"):
         return M.link_ends(l)
@@ -828,7 +835,8 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
               "папку проектов; preview=true вернёт ещё PNG (нужен cairosvg или rsvg-convert).",
               obj({"path": P_PATH, "variant": P_VARIANT, "instance": P_INST,
                    "panels": {"type": "string", "enum": ["classic", "single"], "default": "classic"},
-                   "rotation": {"type": "integer", "enum": [0, 90, 180, 270], "default": 0},
+                   "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
+                                "description": "поворот листа/блока; по умолчанию orientation макетки"},
                    "output": {"type": "string", "description": "имя SVG; по умолчанию рядом с исходным файлом"},
                    "block": {"type": "string", "enum": ["all", "block", "simple"],
                              "description": "нарисовать макетку блоком, как на схеме (all — со всеми выходами)"},
@@ -842,11 +850,11 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             inst, b = pick_instance(s, boards, kind, a.get("instance"))
             if not hasattr(R, "render_block_preview"):
                 raise ToolError("в этой версии bbkit нет превью блока")
-            svg = R.render_block_preview(b, a["block"], rotation=int(a.get("rotation") or 0))
+            svg = R.render_block_preview(b, a["block"], rotation=rot_of(a, b))
             default = f"{stem}_{inst['id'] if kind != 'board' else ''}block_{a['block']}.svg".replace("__", "_")
         elif kind == "board" or a.get("instance"):
             inst, b = pick_instance(s, boards, kind, a.get("instance"))
-            svg = R.render_board_sheet(b, panels=a.get("panels") or "classic", rotation=int(a.get("rotation") or 0))
+            svg = R.render_board_sheet(b, panels=a.get("panels") or "classic", rotation=rot_of(a, b))
             default = (f"{stem}{'_' + a['variant'] if a.get('variant') else ''}_sheet.svg" if kind == "board"
                        else f"{stem}_{inst['id']}_sheet.svg")
         else:
@@ -889,6 +897,28 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             raise ToolError(str(e)) from e
         return res
 
+    @srv.tool("bb_rename", "Переименовывает или переносит файл макетки или схемы в папке проектов. Ничего не "
+              "перезаписывает; ссылки на макетку во всех схемах папки обновляются, у перенесённой схемы "
+              "пересчитываются её пути к макеткам. Отменяется обратным переименованием (не bb_undo).",
+              obj({"from": {"type": "string", "description": "текущий файл"},
+                   "to": {"type": "string", "description": "новое имя/путь, например boards/amp2 (расширение допишется)"}},
+                  ["from", "to"]))
+    def _rename(a):
+        src = store.existing(need(a, "from"))
+        store._check_writable(src)
+        to = str(need(a, "to"))
+        if to.startswith(EX):
+            raise ToolError("в примеры переносить нельзя")
+        try:
+            srv_mod = importlib.import_module("bbkit.server")
+            fn = srv_mod.rename_file
+        except (ImportError, AttributeError) as e:
+            raise ToolError("в этой версии bbkit нет rename_file") from e
+        try:
+            return fn(srv_mod.State(store.root), store.rel(src), to)
+        except (ValueError, PermissionError, OSError, M.ProjectError) as e:
+            raise ToolError(str(e)) from e
+
     @srv.tool("bb_save_file", "Записывает файл макетки или схемы целиком (для крупных правок: bb_get → поменять → "
               "сохранить). data — объект в формате pbit-board/2 или pbit-schematic/2.",
               obj({"path": P_PATH, "data": {"type": "object"}, "force": P_FORCE}, ["path", "data"]))
@@ -918,6 +948,8 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
               obj({"path": P_BOARD_PATH, "id": {"type": "string", "description": "id макетки; по умолчанию имя файла"},
                    "title": {"type": "string"}, "description": {"type": "string", "description": "подзаголовок листа"},
                    "rows": {"type": "integer", "default": 30}, "rails": {"type": "boolean", "default": True},
+                   "orientation": {"type": "integer", "enum": [0, 90, 180, 270],
+                                   "description": "как макетка повёрнута в редакторе и у новых экземпляров"},
                    "split_rails": {"type": "boolean", "default": False},
                    "notes": {"type": "array", "items": {"type": "string"}},
                    "overwrite": {"type": "boolean", "default": False}}, ["path"]))
@@ -927,12 +959,12 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             raise ToolError(f"{store.rel(p)} уже есть (overwrite=true, чтобы заменить)")
         bid = check_id(a.get("id") or p.name.split(".")[0], "id макетки")
         b = M.new_board(bid, int(a.get("rows") or 30), a.get("title") or "")
-        for k in ("description", "rails", "split_rails", "notes"):
+        for k in ("description", "rails", "split_rails", "notes", "orientation"):
             if a.get(k) is not None:
                 b[k] = a[k]
         return mutate(a, "board", lambda d, _p: f"макетка {bid}, {d['rows']} рядов", create=b)
 
-    @srv.tool("bb_update_board", "Меняет поля макетки: title, description, rows, rails, split_rails, notes, id… "
+    @srv.tool("bb_update_board", "Меняет поля макетки: title, description, rows, rails, split_rails, orientation, notes, id… "
               "(null удаляет поле). Детали и выходы — своими инструментами.",
               obj({"path": P_BOARD_PATH, "set": {"type": "object"}, "force": P_FORCE}, ["path", "set"]))
     def _upd_board(a):
@@ -1160,7 +1192,8 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
               "несколько раз под разными id. Без position — справа от остальных.",
               obj({"path": P_SCHEM_PATH, "id": {"type": "string", "description": "id экземпляра (P1, ESP…)"},
                    "board": {"type": "string", "description": "файл макетки относительно папки проектов"},
-                   "position": P_XY, "rotation": {"type": "integer", "enum": [0, 90, 180, 270], "default": 0},
+                   "position": P_XY, "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
+                                                  "description": "по умолчанию — orientation макетки"},
                    "view": {"type": "string", "enum": ["full", "block", "simple"], "default": "full",
                             "description": "full — целиком, block — блок с управляющими и подключёнными выходами, "
                                            "simple — блок только с управляющими"},
@@ -1172,10 +1205,13 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             if M.find_instance(s, iid):
                 raise ToolError(f"экземпляр «{iid}» уже есть")
             ref = board_ref(p, a["board"])
-            inst = {"id": iid, "board": ref, "rotation": int(a.get("rotation") or 0), "view": a.get("view") or "full"}
+            inst = {"id": iid, "board": ref, "rotation": 0, "view": a.get("view") or "full"}
             if a.get("variant"):
                 inst["variant"] = a["variant"]
             boards, _ = M.resolve_boards({"instances": s["instances"] + [inst]}, p.parent)
+            # как в редакторе: без rotation экземпляр повёрнут так же, как макетка (её orientation)
+            inst["rotation"] = int(a["rotation"]) if a.get("rotation") is not None else \
+                int((boards.get(ref) or {}).get("orientation", 0) or 0)
             inst["position"] = list(a["position"]) if a.get("position") else free_position(s, boards)
             s["instances"].append(inst)
             b = boards.get(ref) or {}

@@ -322,9 +322,16 @@ class Workspace:
             return st
 
     def ensure_links(self, mounts=None) -> list[str]:
-        """СРЕДА <- ПРОЕКТ: ссылка в среде на папку проекта."""
+        """СРЕДА <- ПРОЕКТ: ссылка в среде на папку проекта. Ссылки на проект, которых в .mounts
+        больше нет, убираются."""
         made = []
-        for mt in mounts if mounts is not None else self.mounts():
+        mounts = mounts if mounts is not None else self.mounts()
+        want = {mt.env for mt in mounts if mt.kind == "in"}
+        if self.root.is_dir():
+            for x in self.root.iterdir():
+                if x.is_symlink() and x.name not in want and self._inside(Path(os.readlink(x)), self.src):
+                    x.unlink()
+        for mt in mounts:
             if mt.kind != "in":
                 continue
             target = self.proj_path(mt.proj)
@@ -414,12 +421,21 @@ class Workspace:
         mounts = self.mounts()
         ins = [(mt, self.proj_path(mt.proj)) for mt in mounts if mt.kind == "in"]
         shown, added, other = [], [], []
+        files = self.meta().get("files", {})
+        tops_copied = {r.split("/")[0] for r in files}
+        tops_before = {r.split("/")[0] for r in before}
+        known_new = {r.split("/")[0] for r in changed} - tops_before      # папок не было до запуска
+
+        def copied(top):
+            return top in tops_copied or (self.root / top).is_dir() and not (self.root / top).is_symlink()
         for rel in changed:
             p = self.src / rel
             hit = next(((mt, t) for mt, t in ins if self._inside(p, t)), None)
             if hit is None:
                 top = rel.split("/")[0]
-                if "/" not in rel:
+                # код и прочее, что уже скопировано в среду (pbit/, tools/ …), не подменяем ссылкой:
+                # иначе симуляция потеряет свою копию. Такие изменения приходят через env_sync.
+                if "/" not in rel or (top not in known_new and top.lower() not in DATA_NAMES and copied(top)):
                     other.append(rel)
                     continue
                 mt = Mount("in", top + REAL_SUFFIX, top)
@@ -445,6 +461,9 @@ class Workspace:
         parts.append(str(self.src))
         env["PYTHONPATH"] = os.pathsep.join(parts)
         env["BB_REAL"] = "1"
+        if shim:                 # обёртки pio/esptool симуляции — не для настоящей установки
+            sb = os.path.join(shim, "simbin")
+            env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != sb)
         return env
 
     def run_real(self, cmd: list[str], cwd: str | None = None) -> tuple[int, dict]:

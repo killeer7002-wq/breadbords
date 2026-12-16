@@ -133,6 +133,10 @@ def _term_post(handler, path, body):
             _state["tid"] += 1
             t = term.Terminal(cwd, port, ws, real=real, tid=_state["tid"])
             _state["terms"][t.id] = t
+            if port and _state["stand"]:
+                ws_ = _state["stand"].run.c.warnings
+                if ws_:
+                    note = (note + "\n" if note else "") + "\n".join("⚠ " + w for w in ws_)
             if note:
                 with t.lock:
                     t.buf[:0] = (note.replace("\n", "\r\n") + "\r\n").encode()

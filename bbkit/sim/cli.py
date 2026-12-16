@@ -88,9 +88,9 @@ def cmd_serial(a) -> int:
     import time
     s, boards = adapt.load(a.file)
     run = Run(s, boards, sim_over=json.loads(a.sim) if a.sim else None)
+    v = VirtualESP32(run.c, a.esp, pins_header=a.pins_header)     # считает рабочую точку → проверки питания
     for w in run.c.warnings:
         print("внимание:", w, file=sys.stderr)
-    v = VirtualESP32(run.c, a.esp, pins_header=a.pins_header)
 
     def log(cmd, resp):
         if a.verbose:
@@ -136,9 +136,9 @@ def cmd_shell(a) -> int:
         return 2
     s, boards = adapt.load(a.file)
     run = Run(s, boards, sim_over=json.loads(a.sim) if a.sim else None)
+    v = VirtualESP32(run.c, a.esp, pins_header=a.pins_header)     # считает рабочую точку → проверки питания
     for w in run.c.warnings:
         print("внимание:", w, file=sys.stderr)
-    v = VirtualESP32(run.c, a.esp, pins_header=a.pins_header)
     port = PtyPort(v, link=a.link)
     ws = daemon = None
     if not a.no_env:

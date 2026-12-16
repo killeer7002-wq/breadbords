@@ -95,6 +95,7 @@ MODULE_PRESETS = {
 # вид макетки-блока на схеме: board["block"] = {"shape", "width", "fill", "label", "sides": {выход: сторона}, "order": [...]}
 BLOCK_SHAPES = {"rect": "прямоугольник", "chip": "микросхема (выемка сверху)", "round": "скруглённый", "module": "модуль (полоса сверху)"}
 BLOCK_SIDES = ("auto", "left", "right", "top", "bottom")
+ORIENTATIONS = (0, 90, 180, 270)  # board["orientation"]: как макетка повёрнута в редакторе и у новых экземпляров
 INSTANCE_VIEWS = ("full", "block", "simple")  # полная, свёрнутая, упрощённая (только управляющие)
 PORT_DIRS = {
     "in":    {"title": "вход",    "color": "#2a9d8f"},
@@ -374,6 +375,8 @@ def validate_board(b: dict, rep: Report | None = None, where: str = "") -> Repor
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         rep.errors.append(f"{w}: повторяются имена выходов {dup}")
+    if b.get("orientation", 0) not in ORIENTATIONS:
+        rep.errors.append(f"{w}: ориентация макетки — {', '.join(map(str, ORIENTATIONS))} (градусы по часовой)")
     blk = b.get("block")
     if blk is not None:
         if not isinstance(blk, dict):

@@ -95,6 +95,29 @@ MODULE_PRESETS = {
 # вид макетки-блока на схеме: board["block"] = {"shape", "width", "fill", "label", "sides": {выход: сторона}, "order": [...]}
 BLOCK_SHAPES = {"rect": "прямоугольник", "chip": "микросхема (выемка сверху)", "round": "скруглённый", "module": "модуль (полоса сверху)"}
 BLOCK_SIDES = ("auto", "left", "right", "top", "bottom")
+# слои сборки: одинаковые детали вместе, в порядке, в каком их удобно ставить (метки видны всегда)
+ASSEMBLY_LAYERS = [
+    ("wires", "Провода", ("wire",)),
+    ("resistors", "Резисторы", ("resistor", "pot")),
+    ("diodes", "Диоды и светодиоды", ("diode", "led")),
+    ("capacitors", "Конденсаторы", ("capacitor",)),
+    ("transistors", "Транзисторы", ("transistor",)),
+    ("chips", "Микросхемы", ("dip",)),
+    ("modules", "Модули", ("esp32",)),
+    ("power", "Питание", ("source",)),
+]
+
+
+def assembly_layers(board: dict) -> list[dict]:
+    """Слои сборки, которые есть на макетке: [{key, title, kinds, parts: [id]}] по порядку."""
+    out = []
+    for key, title, kinds in ASSEMBLY_LAYERS:
+        ids = [p.get("id", "") for p in board.get("parts", []) if p.get("kind") in kinds]
+        if ids:
+            out.append({"key": key, "title": title, "kinds": list(kinds), "parts": ids})
+    return out
+
+
 ORIENTATIONS = (0, 90, 180, 270)  # board["orientation"]: как макетка повёрнута в редакторе и у новых экземпляров
 INSTANCE_VIEWS = ("full", "block", "simple")  # полная, свёрнутая, упрощённая (только управляющие)
 PORT_DIRS = {

@@ -188,7 +188,7 @@ M.link_ends(link), M.is_multi(link), M.peer_labels(s), M.copy_instance(s, iid)  
 
 Сервер (`bbkit/server.py`): `GET /api/library`, `GET /api/files`, `GET /api/file?path=`,
 `POST /api/file {path, data}` (пути `@examples/…` — примеры, только чтение),
-`POST /api/examples/copy {path, dir?}` (копия примера в папку проектов, без перезаписи), `POST /api/rename {from, to}` (переименование/перенос файла без перезаписи; ссылки `instance.board` во всех схемах обновляются, ответ `{path, kind, updated: [схемы]}`), `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}`,
+`POST /api/examples/copy {path, dir?}` (копия примера в папку проектов, без перезаписи), `POST /api/mkdir {path}`, `POST /api/rmdir {path}` (только пустую), `GET /api/files` → `{files, dirs}`, `POST /api/rename {from, to}` (переименование/перенос файла или папки без перезаписи; ссылки `instance.board` во всех схемах обновляются, ответ `{path, kind, updated: [схемы]}`), `POST /api/render {mode: schematic|board|sheet, schematic, boards | board}` (для `sheet`: `panels` = `classic` | `layers` (слой сборки на панель) | `layer:N` (N-й слой, собранные бледно) | `single`; `rotation` — по умолчанию `orientation` макетки; слои — `assembly_layers` в `/api/library`),
 `POST /api/netlist`, `POST /api/spice`, `POST /api/validate` (тело `{schematic, boards}` или `{board}`).
 Свои адреса: `server.register_get(prefix, fn)` / `server.register_post(prefix, fn)`.
 CLI: `cli.build_parser()` возвращает argparse-парсер, к нему можно добавить подкоманды.

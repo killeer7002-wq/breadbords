@@ -234,6 +234,17 @@ class TestMcp(unittest.TestCase):
         self.assertTrue(c.ok("bb_validate", path="two_pbits.schematic.json")["ok"])
         err, _ = c.call("bb_rename", **{"from": "boards/esp32", "to": "boards/pbit2"})
         self.assertTrue(err)
+        # папки: создать, перенести всю boards/ туда, схемы остаются целыми
+        c.ok("bb_mkdir", path="lib")
+        self.assertIn("lib", c.ok("bb_list_files")["dirs"])
+        r = c.ok("bb_rename", **{"from": "boards", "to": "lib/boards"})
+        self.assertEqual(r["kind"], "dir")
+        self.assertTrue((self.dir / "lib" / "boards" / "esp32.board.json").is_file())
+        self.assertTrue(c.ok("bb_validate", path="two_pbits.schematic.json")["ok"])
+        c.ok("bb_mkdir", path="empty")
+        c.ok("bb_rmdir", path="empty")
+        err, _ = c.call("bb_rmdir", path="lib")
+        self.assertTrue(err)
 
     def test_existing_examples_and_paths(self):
         c = self.c

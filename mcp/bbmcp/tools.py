@@ -757,7 +757,12 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
                                           for i in d["instances"]],
                             "instances_variants": {i["id"]: i["variant"] for i in d["instances"] if i.get("variant")},
                             "links": [link_text(l) for l in d["links"]]})
-        return {"dir": str(store.root), "files": out,
+        try:
+            mod = importlib.import_module("bbkit.server")
+            dirs = mod.list_dirs(mod.State(store.root)) if hasattr(mod, "list_dirs") else []
+        except ImportError:
+            dirs = []
+        return {"dir": str(store.root), "dirs": dirs, "files": out,
                 "note": "файлы с @examples/ — примеры из репозитория, только для чтения (bb_copy_example копирует)"}
 
     @srv.tool("bb_get", "Содержимое файла макетки или схемы (JSON после нормализации) и результат проверки. "
@@ -834,7 +839,9 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
               "лист сборки (4 панели + спецификация); схема → общий вид экземпляров со связями. Пишет SVG в "
               "папку проектов; preview=true вернёт ещё PNG (нужен cairosvg или rsvg-convert).",
               obj({"path": P_PATH, "variant": P_VARIANT, "instance": P_INST,
-                   "panels": {"type": "string", "enum": ["classic", "single"], "default": "classic"},
+                   "panels": {"type": "string", "default": "classic",
+                              "description": "classic — 4 панели; single — одна; layers — по панели на каждый слой "
+                                             "сборки + «всё вместе»; layer:N — только N-й слой (собранные бледно)"},
                    "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
                                 "description": "поворот листа/блока; по умолчанию orientation макетки"},
                    "output": {"type": "string", "description": "имя SVG; по умолчанию рядом с исходным файлом"},
@@ -897,27 +904,52 @@ def register(srv: Server, store: Store, bb_home: Path) -> None:
             raise ToolError(str(e)) from e
         return res
 
-    @srv.tool("bb_rename", "Переименовывает или переносит файл макетки или схемы в папке проектов. Ничего не "
-              "перезаписывает; ссылки на макетку во всех схемах папки обновляются, у перенесённой схемы "
-              "пересчитываются её пути к макеткам. Отменяется обратным переименованием (не bb_undo).",
-              obj({"from": {"type": "string", "description": "текущий файл"},
-                   "to": {"type": "string", "description": "новое имя/путь, например boards/amp2 (расширение допишется)"}},
-                  ["from", "to"]))
-    def _rename(a):
-        src = store.existing(need(a, "from"))
-        store._check_writable(src)
-        to = str(need(a, "to"))
-        if to.startswith(EX):
-            raise ToolError("в примеры переносить нельзя")
+    def server_mod():
         try:
-            srv_mod = importlib.import_module("bbkit.server")
-            fn = srv_mod.rename_file
-        except (ImportError, AttributeError) as e:
-            raise ToolError("в этой версии bbkit нет rename_file") from e
+            return importlib.import_module("bbkit.server")
+        except ImportError as e:
+            raise ToolError(f"не импортируется bbkit.server: {e}") from e
+
+    def server_call(name: str, *args):
+        mod = server_mod()
+        fn = getattr(mod, name, None)
+        if fn is None:
+            raise ToolError(f"в этой версии bbkit нет {name}()")
         try:
-            return fn(srv_mod.State(store.root), store.rel(src), to)
+            return fn(mod.State(store.root), *args)
         except (ValueError, PermissionError, OSError, M.ProjectError) as e:
             raise ToolError(str(e)) from e
+
+    @srv.tool("bb_rename", "Переименовывает или переносит файл макетки/схемы или целую папку внутри папки проектов. "
+              "Ничего не перезаписывает; ссылки instance.board во всех схемах обновляются (и на перенесённые "
+              "макетки, и у перенесённых схем). Отменяется обратным переименованием (не bb_undo).",
+              obj({"from": {"type": "string", "description": "текущий файл или папка"},
+                   "to": {"type": "string", "description": "новое имя/путь, например boards/amp2 (у файла расширение допишется)"}},
+                  ["from", "to"]))
+    def _rename(a):
+        frm = str(need(a, "from")).strip().strip("/")
+        to = str(need(a, "to"))
+        if frm.startswith(EX) or to.startswith(EX):
+            raise ToolError("примеры не переименовываются (сначала bb_copy_example)")
+        d = store.resolve(frm)
+        if d.is_dir():
+            rel = store.rel(d)
+        else:
+            rel = store.rel(store.existing(frm))
+        return server_call("rename_file", rel, to)
+
+    @srv.tool("bb_mkdir", "Создаёт папку в папке проектов (например, для отдельной схемы с её макетками).",
+              obj({"path": {"type": "string"}}, ["path"]))
+    def _mkdir(a):
+        rel = str(need(a, "path")).strip().strip("/")
+        store.resolve(rel)  # проверка «внутри папки проектов»
+        return server_call("make_dir", rel)
+
+    @srv.tool("bb_rmdir", "Удаляет ПУСТУЮ папку в папке проектов.", obj({"path": {"type": "string"}}, ["path"]))
+    def _rmdir(a):
+        rel = str(need(a, "path")).strip().strip("/")
+        store.resolve(rel)
+        return server_call("remove_dir", rel)
 
     @srv.tool("bb_save_file", "Записывает файл макетки или схемы целиком (для крупных правок: bb_get → поменять → "
               "сохранить). data — объект в формате pbit-board/2 или pbit-schematic/2.",

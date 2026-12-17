@@ -57,7 +57,7 @@ def _load_fast():
         if not so.exists():
             tmp = so.with_suffix(f".{os.getpid()}.tmp")
             cc = os.environ.get("CC", "cc")
-            subprocess.run([cc, "-O3", "-shared", "-fPIC", "-o", str(tmp), str(src)], check=True,
+            subprocess.run([cc, "-O3", "-shared", "-fPIC", "-o", str(tmp), str(src), "-lm"], check=True,
                            capture_output=True, timeout=60)
             tmp.replace(so)
         lib = ctypes.CDLL(str(so))
@@ -67,6 +67,15 @@ def _load_fast():
         lib.run_block.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, V, V, V, V, V, V, V, V, V,
                                   ctypes.c_int, V, ctypes.c_int, V, ctypes.c_int, ctypes.c_long, V, V, V,
                                   ctypes.c_int, V, V]
+        if hasattr(lib, "run_block3"):
+            I = ctypes.c_int
+            L = ctypes.c_long
+            lib.run_block3.restype = I
+            lib.run_block3.argtypes = ([I, I, I, I, I, V, I, V, V, V, I, V, V, V,       # размеры, S, CT, BT
+                                        V, V, I, V, I, V, I, L, V, V, V, V,            # x, шум, запись, буферы
+                                        I, V, V, V] + [V] * 9 + [V,                    # участки, ключи, указатели
+                                        V, V, I, V, L, V, V, I, V, L,                  # W, источники, хэш, отметки
+                                        I, V, V, V, V, V])                             # белый шум
         _FAST = lib
     except (OSError, subprocess.SubprocessError) as e:
         _FAST_ERR = f"{type(e).__name__}: {e}"
@@ -171,8 +180,26 @@ class Builder:
         return len(self.devices) - 1
 
 
+def _seg_hash(seg) -> int:
+    """FNV-1a по байтам набора участков (как seg_hash в fastloop.c)."""
+    h = 2166136261
+    for b in np.asarray(seg, np.int8).tobytes():
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def _hash_put(T, i):
+    """Положить слот i в хэш-таблицу T["hash"] (открытая адресация, размер — степень двойки)."""
+    H = T["hash"]
+    m = len(H) - 1
+    h = int(T["h"][i]) & m
+    while H[h] >= 0:
+        h = (h + 1) & m
+    H[h] = i
+
+
 class _Region:
-    __slots__ = ("M", "Ms", "m0", "act", "lo", "hi", "u", "u_ver", "seg", "addr")
+    __slots__ = ("M", "Ms", "m0", "act", "lo", "hi", "u", "u_ver", "seg", "addr", "dt", "G", "Q", "U", "slot")
 
 
 class Engine:
@@ -215,7 +242,13 @@ class Engine:
                 self.Bd[d["a"], k] -= 1.0
             if d["b"] >= 0:
                 self.Bd[d["b"], k] += 1.0
+        wk = [k for k, d in enumerate(bld.drives) if d["kind"] == "white" and d["density"]]
+        self._white_k = np.array(wk, np.int64)
+        self._white_sig = np.array([bld.drives[k]["density"] for k in wk], np.float64)
         self._rtn_state = np.zeros(max(nd, 1))
+        self._rtn_rem: dict = {}
+        self._pink_bank: dict = {}
+        self.slow: list = []          # медленные изменения источников (дрейф): см. add_drift
         # приборы
         self.ndev = nd_ = len(bld.devices)
         self.W = np.zeros((max(nd_, 1), n))
@@ -234,18 +267,49 @@ class Engine:
             self.W[:] = 0
         self.seg = np.zeros(max(nd_, 1), np.int8)
         self._cache: OrderedDict = OrderedDict()
-        self.cache_max = 4000
+        self.cache_max = 4000           # наборов участков в кэше, не больше
+        self.cache_mb = 400.0           # и не больше стольких мегабайт
+        self._cap = None
+        self._tabs: dict = {}
+        self._tick = 0                  # счётчик шагов для отметок использования наборов
         self.x = np.zeros(n)
         self.t = 0.0
         self.step_count = 0
         self._batch = None
+        self._batch_white = True
+        # генератор белого шума в C (xoshiro256**, зиккурат); начальное состояние — из seed
+        self._xo = self.rng.integers(1, 2 ** 63, size=4, dtype=np.uint64)
+        self._eta = np.zeros(max(nd, 1))
         self._bi = 0
         self.batch_len = 2048
         self.regions_built = 0
+        self._evicted = 0
+        # приведённая форма для run_block3. Новые напряжения x' = A⁻¹·(Cm/dt·x + Bd·шум) + u, и правая
+        # часть отлична от нуля только в узлах Tn (там, где есть ёмкости и шумовые приводы), а из x нужны
+        # только узлы с ёмкостями S. Поэтому на шаге считаются лишь входы приборов и узлы S —
+        # (приборы + |S|) × |Tn| умножений вместо n × (n + приводы); остальные узлы — по требованию.
+        self._S = np.flatnonzero(np.abs(self.Cm).sum(0) > 0).astype(np.int64)
+        rows_c = np.flatnonzero(np.abs(self.Cm).sum(1) > 0)
+        rows_d = np.flatnonzero(np.abs(self.Bd[:, :nd]).sum(1) > 0) if nd else np.zeros(0, np.int64)
+        self._Tn = np.union1d(rows_c, rows_d).astype(np.int64)
+        sub = self.Cm[np.ix_(self._Tn, self._S)]
+        r_, c_ = np.nonzero(sub)
+        self._CT = (r_.astype(np.int32), c_.astype(np.int32), sub[r_, c_].astype(np.float64))
+        sub = self.Bd[self._Tn][:, :nd] if nd else np.zeros((len(self._Tn), 0))
+        r_, c_ = np.nonzero(sub)
+        self._BT = (np.ascontiguousarray(r_, np.int32), np.ascontiguousarray(c_, np.int32),
+                    np.ascontiguousarray(sub[r_, c_], np.float64))
+        self._CT_dt: dict = {}
 
     # ------------------------------------------------------------ источники
     def set_source(self, name: str, value: float):
+        """Задать номинал источника (если у него есть дрейф — значение = номинал + текущий дрейф)."""
         k = self.src_index[name]
+        for d in self.slow:
+            if d["k"] == k:
+                d["nom"] = float(value)
+                value = value + d["x"]
+                break
         if self.s[k] != value:
             self.s[k] = value
             self.s_ver += 1
@@ -284,6 +348,8 @@ class Engine:
         R = self._cache.get(key)
         if R is not None:
             self._cache.move_to_end(key)
+            if R.slot >= 0:
+                self._tabs[dt]["stamp"][R.slot] = self._tick
             return R
         A, b = self._assemble(seg, dt)
         try:
@@ -291,30 +357,78 @@ class Engine:
         except np.linalg.LinAlgError:
             Ainv = np.linalg.pinv(A)
         R = _Region()
-        if dt:
-            R.M = np.ascontiguousarray(np.hstack([Ainv @ (self.Cm / dt), Ainv @ self.Bd]))
-        else:
-            R.M = np.ascontiguousarray(np.hstack([np.zeros((self.n, self.n)), Ainv @ self.Bd]))
-        R.Ms = Ainv @ self.Bs
+        R.Ms = np.ascontiguousarray(Ainv @ self.Bs)
         R.m0 = Ainv @ b
+        if dt and len(self._Tn):
+            R.G = np.ascontiguousarray(Ainv[:, self._Tn])
+            # хранится транспонированной (столбец на узел Tn): в C это сложение векторов, оно векторизуется
+            R.Q = np.ascontiguousarray(np.vstack([self.W[:self.ndev] @ R.G, R.G[self._S]]).T)
+        else:
+            R.G = R.Q = None
+        R.M = None
+        if R.Q is None or not self.ndev or _load_fast() is None:    # полная матрица — только для запасных способов счёта
+            if dt:
+                R.M = np.ascontiguousarray(np.hstack([Ainv @ (self.Cm / dt), Ainv @ self.Bd]))
+            else:
+                R.M = np.ascontiguousarray(np.hstack([np.zeros((self.n, self.n)), Ainv @ self.Bd]))
+        R.U = np.zeros(self.ndev + len(self._S)) if R.Q is not None else None
         R.act = self._gate(seg)
         lo = np.where(seg == 0, -INF, np.where(seg == 1, self.BP[:, 0], self.BP[:, 1]))
         hi = np.where(seg == 0, self.BP[:, 0], np.where(seg == 1, self.BP[:, 1], INF))
         R.lo, R.hi = lo, hi
-        R.u = None
+        R.u = np.zeros(self.n)            # массивы постоянные (на них указывает таблица C), значения — в _u
         R.u_ver = -1
         R.addr = None
         R.seg = seg.copy()
+        R.dt = dt
+        R.slot = -1
+        if len(self._cache) >= self._cache_cap():
+            self._evict()
         self._cache[key] = R
         self.regions_built += 1
-        if len(self._cache) > self.cache_max:
-            self._cache.popitem(last=False)
+        if R.Q is not None:
+            self._tab_add(R)
         return R
+
+    def _cache_cap(self) -> int:
+        """Сколько наборов участков держать: не больше cache_max и не больше ~cache_mb мегабайт."""
+        if self._cap is None:
+            per = 8 * (self.n * (len(self.s) + 4) + (self.ndev + len(self._S) + self.n) * max(len(self._Tn), 1)
+                       + 4 * self.ndev) + 600
+            self._cap = max(256, min(self.cache_max, int(self.cache_mb * 1e6 / per)))
+        return self._cap
+
+    def _evict(self):
+        """Выкинуть четверть давно не использованных наборов (по отметкам времени, которые ставит и C)."""
+        items = list(self._cache.items())
+        def last(kv):
+            R = kv[1]
+            return self._tabs[R.dt]["stamp"][R.slot] if R.slot >= 0 else -1
+        items.sort(key=last)
+        drop = items[:max(1, len(items) // 4)]
+        touched = set()
+        for key, R in drop:
+            del self._cache[key]
+            if R.slot >= 0:
+                T = self._tabs[R.dt]
+                T["regs"][R.slot] = None
+                T["free"].append(R.slot)
+                R.slot = -1
+                touched.add(R.dt)
+        self._evicted += len(drop)
+        for dt in touched:
+            self._rehash(self._tabs[dt])
 
     def _u(self, R):
         if R.u_ver != self.s_ver:
-            R.u = R.Ms @ self.s + R.m0
+            np.matmul(R.Ms, self.s, out=R.u)
+            R.u += R.m0
             R.u_ver = self.s_ver
+            if R.Q is not None:
+                nd_ = self.ndev
+                np.matmul(self.W[:nd_], R.u, out=R.U[:nd_])
+                R.U[:nd_] += self.w0[:nd_]
+                R.U[nd_:] = R.u[self._S]
         return R.u
 
     # ------------------------------------------------------------ рабочая точка
@@ -322,7 +436,7 @@ class Engine:
         """Рабочая точка: включаем питание и досчитываем без шума, увеличивая шаг (1 мкс … 1 мс).
         Для кусочно-линейной схемы это надёжнее прямого решения по постоянному току."""
         for dt, steps in ((1e-7, 50), (1e-6, 100), (1e-5, 100), (1e-4, 200), (1e-3, 2000), (1e-4, 50), (1e-5, 50)):
-            self.run(steps, dt=dt, noise=False)
+            self.run(steps, dt=dt, noise=False, drift=False)
         self.t = 0.0
         return self.x
 
@@ -333,31 +447,147 @@ class Engine:
         self.run(steps, dt=dt, noise=False)
 
     # ------------------------------------------------------------ шум
-    def _new_batch(self, B):
+    def _new_batch(self, B, white: bool = True):
+        """Пачка шума на B шагов (шаги × приводы). white=False — без белых приводов (их считает C)."""
         nd = max(self.nd, 1)
         out = np.zeros((B, nd))
         dt = self.dt
         t0 = self.step_count
+        self._batch_white = white
+        wk = self._white_k
+        if len(wk) and white:
+            # все белые источники одним вызовом (так быстрее, чем по столбцу)
+            sig = self._white_sig * math.sqrt(1.0 / (2 * dt))
+            out[:, wk] = self.rng.standard_normal((B, len(wk))) * sig
         for k, d in enumerate(self.bld.drives):
             kind = d["kind"]
             if kind == "white":
-                sig = d["density"] * math.sqrt(1.0 / (2 * dt))
-                if sig:
-                    out[:, k] = self.rng.standard_normal(B) * sig
+                continue
             elif kind == "rtn":
-                p = min(1.0, d["rate"] * dt)
-                flips = self.rng.random(B) < p
-                st = (np.cumsum(flips) + self._rtn_state[k]) % 2
-                self._rtn_state[k] = st[-1] if B else self._rtn_state[k]
-                out[:, k] = st * d["amp"]
+                out[:, k] = self._rtn(k, d, B, dt) * d["amp"]
+            elif kind == "pink":
+                out[:, k] = self._pink(k, d, B, dt)
             elif kind == "sine":
                 tt = (t0 + np.arange(B)) * dt
                 out[:, k] = d["amp"] * np.sin(2 * math.pi * d["freq"] * tt + d.get("phase", 0.0))
         return out
 
+    def _rtn(self, k, d, B, dt):
+        """Телеграфный шум 0/1. Симметричный (rate — частота переключений) или несимметричный:
+        t_on/t_off — средние времена в состояниях 1 и 0 (экспоненциальные)."""
+        st = self._rtn_state
+        if "t_on" not in d:
+            p = min(1.0, d["rate"] * dt)
+            flips = self.rng.random(B) < p
+            x = (np.cumsum(flips) + st[k]) % 2
+            st[k] = x[-1] if B else st[k]
+            return x
+        # несимметричный: храним состояние и остаток времени в нём (в шагах)
+        rem = self._rtn_rem.get(k)
+        cur = int(st[k])
+        if rem is None:
+            rem = self.rng.exponential((d["t_on"] if cur else d["t_off"]) / dt)
+        x = np.empty(B)
+        i = 0
+        while i < B:
+            n = int(min(B - i, math.ceil(rem))) if rem > 0 else 0
+            if n:
+                x[i:i + n] = cur
+                i += n
+                rem -= n
+            if rem <= 0:
+                cur ^= 1
+                rem += self.rng.exponential((d["t_on"] if cur else d["t_off"]) / dt)
+        st[k] = cur
+        self._rtn_rem[k] = rem
+        return x
+
+    def _pink(self, k, d, B, dt):
+        """Шум 1/f («фликкер»): сумма процессов Орнштейна–Уленбека с частотами среза через ~октаву
+        от f_lo до f_hi. Плотность (одностор.) ≈ density²·f_c/f — равна белой density на частоте f_c."""
+        bank = self._pink_bank.get(k)
+        if bank is None:
+            f_lo, f_hi = d.get("f_lo", 1.0), d.get("f_hi", 1e5)
+            n = max(2, int(math.ceil(math.log(f_hi / f_lo) / math.log(2.0))) + 1)
+            fs = np.geomspace(f_lo, f_hi, n)
+            lam = 2 * math.pi * fs
+            r = fs[1] / fs[0]
+            # Σ 4σ²λ/(λ²+ω²) по лог-сетке ≈ 4σ²·(π/2)/(ω·ln r) → σ² = A²·ln r/(2π)·(2π)/... подбираем численно
+            f_test = math.sqrt(f_lo * f_hi)
+            w = 2 * math.pi * f_test
+            unit = float(np.sum(4 * lam / (lam ** 2 + w ** 2)))
+            A2 = d["density"] ** 2 * d["f_c"]           # S(f) = A2/f
+            var = A2 / f_test / unit                    # σ² каждого процесса
+            a = np.exp(-lam * dt)
+            bank = {"a": a, "b": np.sqrt(var * (1 - a ** 2)), "x": self.rng.standard_normal(n) * math.sqrt(var)}
+            self._pink_bank[k] = bank
+        a, b, x = bank["a"], bank["b"], bank["x"]
+        out = np.zeros(B)
+        if "CH" not in bank:
+            lam_dt = float(-np.log(a).max())
+            CH = max(1, min(512, int(6.0 / max(lam_dt, 1e-12))))   # кусками: a^±n не теряют точность
+            j = np.arange(CH)[:, None]
+            bank.update(CH=CH, pw1=a[None, :] ** (j + 1), pj=a[None, :] ** j, pinv=b[None, :] / a[None, :] ** j)
+        CH, pw1, pj, pinv = bank["CH"], bank["pw1"], bank["pj"], bank["pinv"]
+        for s0 in range(0, B, CH):
+            m = min(CH, B - s0)
+            xi = self.rng.standard_normal((m, len(a)))
+            # x_j = a^(j+1)·x0 + Σ_{i≤j} a^(j−i)·b·ξ_i
+            seq = pw1[:m] * x[None, :] + np.cumsum(xi * pinv[:m], axis=0) * pj[:m]
+            out[s0:s0 + m] = seq.sum(axis=1)
+            x = seq[-1].copy()
+        bank["x"] = x
+        # шум задан как напряжение/ток в единицах density → сразу ток
+        return out
+
     # ------------------------------------------------------------ переходный процесс
+    # ------------------------------------------------------------ дрейф источников
+    def add_drift(self, name: str, sigma: float, tau: float, tc: float = 0.0):
+        """Медленный дрейф источника name: процесс Орнштейна–Уленбека (σ, В; τ, с) вокруг номинала.
+        Обновляется раз в DRIFT_STEP модельного времени (сам по себе медленный)."""
+        k = self.src_index.get(name)
+        if k is None or (not sigma and not tc):
+            return
+        self.slow.append({"k": k, "nom": float(self.s[k]), "sigma": float(sigma), "tau": max(float(tau), 1e-3),
+                          "x": float(self.rng.standard_normal() * sigma), "t": 0.0})
+        self.s[k] = self.slow[-1]["nom"] + self.slow[-1]["x"]
+        self.s_ver += 1
+
+    def _drift_step(self, h: float):
+        for d in self.slow:
+            a = math.exp(-h / d["tau"])
+            d["x"] = d["x"] * a + d["sigma"] * math.sqrt(1 - a * a) * float(self.rng.standard_normal())
+            self.s[d["k"]] = d["nom"] + d["x"]
+        if self.slow:
+            self.s_ver += 1
+
+    DRIFT_STEP = 0.02      # дрейф медленный (секунды–минуты): обновлять раз в 20 мс модельного времени
+
     def run(self, steps: int, rec=None, rec_all: bool = False, dt: float | None = None, noise: bool = True,
-            every: int = 1):
+            every: int = 1, drift: bool = True):
+        """Как _run, но с медленным дрейфом источников (если есть): отрезками по DRIFT_STEP."""
+        dt_run = self.dt if dt is None else dt
+        if not self.slow or not drift or steps * dt_run <= self.DRIFT_STEP:
+            if self.slow and drift:
+                self._drift_acc = getattr(self, "_drift_acc", 0.0) + steps * dt_run
+                if self._drift_acc >= self.DRIFT_STEP:
+                    self._drift_step(self._drift_acc)
+                    self._drift_acc = 0.0
+            return self._run(steps, rec, rec_all, dt, noise, every)
+        chunk = max(every, int(self.DRIFT_STEP / dt_run) // every * every)
+        parts = []
+        done = 0
+        while done < steps:
+            m = min(chunk, steps - done)
+            r = self._run(m, rec, rec_all, dt, noise, every)
+            if r is not None:
+                parts.append(r)
+            done += m
+            self._drift_step(m * dt_run)
+        return np.concatenate(parts) if parts else None
+
+    def _run(self, steps: int, rec=None, rec_all: bool = False, dt: float | None = None, noise: bool = True,
+             every: int = 1):
         """Сделать steps шагов. rec — индексы узлов для записи (каждый every-й шаг);
         rec_all — записать все узлы. Возвращает массив (шаги/every × узлы) float64 или None."""
         dt_run = self.dt if dt is None else dt
@@ -379,6 +609,8 @@ class Engine:
         xn = np.zeros(n)
         zero_row = np.zeros(nd)
         batch, bi = (self._batch, self._bi) if use_noise else (None, 0)
+        if lib is None and batch is not None and not self._batch_white:
+            batch = None                     # пачка без белого шума (его считал C) — здесь нужна полная
         k = 0
         if lib is not None:
             x, R = self._run_fast(lib, R, u, x, steps, rec, out, every, use_noise, batch, bi, dt_run)
@@ -420,8 +652,68 @@ class Engine:
             self.step_count += steps
         return out
 
+    # ------------------------------------------------------------ таблица наборов для C
+    # Для каждого шага dt — таблица: ключи (участки всех приборов), указатели на матрицы набора, версия
+    # источников, при которой посчитан u (C пересчитывает сам), отметка последнего использования (для
+    # вытеснения) и хэш-таблица ключ → номер. Номера (слоты) постоянны, освободившиеся занимают новые наборы.
+    PTR = ("Q", "U", "G", "u", "lo", "hi", "act", "Ms", "m0")
+
+    def _tab_new(self, dt):
+        cap = 64
+        T = {"dt": dt, "keys": np.zeros((cap, max(self.ndev, 1)), np.int8),
+             "ptr": np.zeros((len(self.PTR), cap), np.uintp), "ver": np.full(cap, -1, np.int64),
+             "stamp": np.zeros(cap, np.int64), "h": np.zeros(cap, np.uint32),
+             "hash": np.full(4 * cap, -1, np.int32), "n": 0, "regs": [], "free": []}
+        self._tabs[dt] = T
+        return T
+
+    def _tab_add(self, R):
+        T = self._tabs.get(R.dt) or self._tab_new(R.dt)
+        if T["free"]:
+            i = T["free"].pop()
+            T["regs"][i] = R
+        else:
+            i = T["n"]
+            if i >= len(T["ver"]):
+                c2 = 2 * len(T["ver"])
+                for name, fill in (("keys", 0), ("ver", -1), ("stamp", 0), ("h", 0)):
+                    a = T[name]
+                    b = np.full((c2,) + a.shape[1:], fill, a.dtype)
+                    b[:i] = a[:i]
+                    T[name] = b
+                p = np.zeros((len(self.PTR), c2), np.uintp)
+                p[:, :i] = T["ptr"][:, :i]
+                T["ptr"] = p
+                T["hash"] = np.full(4 * c2, -1, np.int32)
+                self._rehash(T)
+            T["regs"].append(R)
+            T["n"] = i + 1
+        R.slot = i
+        T["keys"][i, :len(R.seg)] = R.seg
+        for r, name in enumerate(self.PTR):
+            T["ptr"][r, i] = getattr(R, name).ctypes.data
+        T["ver"][i] = -1                    # u ещё не считан: C посчитает при первом заходе
+        T["stamp"][i] = self._tick
+        T["h"][i] = _seg_hash(R.seg)
+        _hash_put(T, i)
+
+    @staticmethod
+    def _rehash(T):
+        T["hash"][:] = -1
+        for i, R in enumerate(T["regs"]):
+            if R is not None:
+                _hash_put(T, i)
+
+    def _ct(self, dt):
+        """Ёмкостная часть правой части для шага dt (разреженно, в координатах Tn × S)."""
+        v = self._CT_dt.get(dt)
+        if v is None:
+            v = self._CT_dt[dt] = np.ascontiguousarray(self._CT[2] / dt)
+        return v
+
     def _run_fast(self, lib, R, u, x, steps, rec, out, every, use_noise, batch, bi, dt_run):
-        """Цикл на C: C делает шаги, пока приборы на своих участках; смену участков решает Python."""
+        """Цикл на C: C делает шаги и сам переключает уже известные наборы участков; новые наборы
+        (и устаревшие после смены источников) достраивает Python."""
         n, nd, ndev = self.n, max(self.nd, 1), self.ndev
         W = np.ascontiguousarray(self.W)
         w0 = np.ascontiguousarray(self.w0)
@@ -438,32 +730,70 @@ class Engine:
         bpp, segp = bp.ctypes.data, segbuf.ctypes.data
         cache = self._cache
         k, tries = 0, 0
+        import ctypes
+        rb3 = getattr(lib, "run_block3", None) if (dt_run and len(self._Tn) and R.Q is not None) else None
+        if rb3 is not None:
+            S, ns, nt = self._S, len(self._S), len(self._Tn)
+            ctr, ctc, _ = self._CT
+            ctv = self._ct(dt_run)
+            btr, btc, btv = self._BT
+            rhs = np.zeros(nt)
+            rhs_last = np.zeros(nt)
+            q = np.zeros(ndev + ns)
+            xs = np.zeros(max(ns, 1))
+            red = (ns, nt, S.ctypes.data, len(ctv), ctr.ctypes.data, ctc.ctypes.data, ctv.ctypes.data,
+                   len(btv), btr.ctypes.data, btc.ctypes.data, btv.ctypes.data)
+            bufs = (rhs.ctypes.data, rhs_last.ctypes.data, q.ctypes.data, xs.ctypes.data)
+            wk32 = np.ascontiguousarray(self._white_k, np.int32)
+            wsig = np.ascontiguousarray(self._white_sig * math.sqrt(1.0 / (2 * self.dt)))
+            pending = ctypes.c_int(0)
+            wargs = (len(wk32), wk32.ctypes.data, wsig.ctypes.data, self._xo.ctypes.data, self._eta.ctypes.data,
+                     ctypes.byref(pending))
+            if use_noise and batch is not None and self._batch_white:
+                batch = None                 # пачка с белым шумом — от другого способа счёта; новая без него
+        elif use_noise and batch is not None and not self._batch_white:
+            batch = None
         run_block = lib.run_block
-        Ra = self._addr(R, u)
+        cur = ctypes.c_int(0)
+        Ra = self._addr(R, u) if rb3 is None else None
         while k < steps:
             if use_noise:
                 if batch is None or bi >= len(batch):
-                    batch = self._new_batch(self.batch_len)
+                    batch = self._new_batch(self.batch_len, white=rb3 is None)
                     bi = 0
                 m = min(steps - k, len(batch) - bi)
                 nzp = batch.ctypes.data + bi * nd * 8
             else:
                 m, nzp = steps - k, None
-            done = run_block(n, nd, ndev, Ra[0], Ra[1], Wp, w0p, Ra[2], Ra[3], xp, nzp, Ra[4], m, recp, nrec,
-                             outp, every, k, zp, xnp, yp, 1 if tries >= 16 else 0, bpp, segp)
+            if rb3 is not None:
+                T = self._tabs[dt_run]
+                cur.value = R.slot
+                pp = T["ptr"]
+                done = rb3(n, nd, ndev, *red, xp, nzp, m, recp, nrec, outp, every, k, *bufs,
+                           1 if tries >= 16 else 0, bpp, segp, T["keys"].ctypes.data,
+                           *(pp[r].ctypes.data for r in range(len(self.PTR))), ctypes.byref(cur),
+                           Wp, w0p, len(self.s), self.s.ctypes.data, self.s_ver,
+                           T["ver"].ctypes.data, T["hash"].ctypes.data, len(T["hash"]) - 1,
+                           T["stamp"].ctypes.data, self._tick, *wargs)
+                R = T["regs"][cur.value]
+                self._tick += done
+            else:
+                done = run_block(n, nd, ndev, Ra[0], Ra[1], Wp, w0p, Ra[2], Ra[3], xp, nzp, Ra[4], m, recp, nrec,
+                                 outp, every, k, zp, xnp, yp, 1 if tries >= 16 else 0, bpp, segp)
             k += done
             if use_noise:
                 bi += done
             if done == m:
                 tries = 0
                 continue
-            # прибор сменил участок: новые матрицы (из кэша) и тот же шаг заново
+            # прибор сменил участок на новый: новые матрицы и тот же шаг заново
             tries = tries + 1 if done == 0 else 1
             R = cache.get((dt_run, segbuf.tobytes()))
             if R is None:
                 R = self._region(segbuf.copy(), dt_run)
             u = self._u(R)
-            Ra = self._addr(R, u)
+            if rb3 is None:
+                Ra = self._addr(R, u)
         self._batch, self._bi = batch, bi
         return x, R
 

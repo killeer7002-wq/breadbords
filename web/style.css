@@ -344,3 +344,36 @@ table.blocktable.disabled { opacity: .5; pointer-events: none; }
 .list li.group.fgroup.collapsed::before { transform: rotate(-90deg); }
 .list li.group.fgroup:hover { color: var(--fg); }
 .list li.group.fgroup .count { margin-left: auto; font-weight: 400; opacity: .7; }
+
+/* слои сборки (редактор макетки) */
+#layerBar { left: 12px; bottom: 12px; display: flex; flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; align-items: center; gap: 2px; padding: 3px 5px; z-index: 3; max-width: calc(100% - 210px); font-size: 12px; }
+#layerBar[hidden] { display: none; }
+#layerBar .lb-title { padding: 0 6px 0 2px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 11px; }
+#layerBar button { min-height: 26px; padding: 0 8px; font-size: 12px; gap: 5px; }
+#layerBar button.on { background: var(--accent); color: #fff; }
+#layerBar button.on .count { color: #fff; opacity: .85; }
+#layerBar button.done { opacity: .6; }
+#layerBar button[disabled] { opacity: .35; pointer-events: none; }
+#layerBar .count { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#canvas .part.lay-dim { opacity: .2; }
+#canvas .part.lay-hide { display: none; }
+.svgask { width: min(520px, 94vw); }
+.svgopts { display: grid; gap: 8px; margin: 12px 0; }
+.svgopt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 9px 12px; min-height: 0; height: auto; white-space: normal; }
+.svgopt:hover, .svgopt:focus-visible { border-color: var(--accent); }
+
+/* дерево папок в списке файлов */
+.list.files li.dir { display: flex; align-items: center; gap: 6px; padding-top: 4px; padding-bottom: 4px; font-weight: 600; user-select: none; }
+.list.files li.dir::before { content: ""; flex: none; width: 16px; height: 16px; background: var(--muted); opacity: .85;
+  -webkit-mask: var(--ico) center / 16px no-repeat; mask: var(--ico) center / 16px no-repeat;
+  --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z'/%3E%3Cpath d='M3 10h18'/%3E%3C/svg%3E"); }
+.list.files li.dir.collapsed::before { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z'/%3E%3C/svg%3E"); }
+.list.files li.dir .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list.files li.dir .count { margin-left: auto; font-weight: 400; font-size: 11px; color: var(--muted); }
+.list.files li.dir:hover .count { visibility: hidden; }
+.list.files li.dir.cur { color: var(--accent); }
+.list.files li.dir.cur::before { background: var(--accent); }
+.list.files li.drop, .list li.group.fgroup.drop { outline: 2px dashed var(--accent); outline-offset: -2px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.list.files li[draggable=true] { cursor: pointer; }
+.list li.group.fgroup .acts { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); text-transform: none; letter-spacing: 0; font-weight: 400; }
+.list li.group.fgroup:hover .count { visibility: hidden; }

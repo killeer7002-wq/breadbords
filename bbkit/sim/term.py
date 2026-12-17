@@ -74,6 +74,67 @@ if _P:
             spec.loader.exec_module = exec_module
             return spec
     _sys.meta_path.insert(0, _BBFinder())
+
+    # Виртуальная ESP32 считает медленнее настоящей: пока она занята командой (есть файл-метка
+    # BB_VIRTUAL_BUSY, его процесс жив), чтение строки из её порта не кончается пустым ответом по
+    # таймауту, а ждёт ответа. Для других портов и для настоящей платы ничего не меняется.
+    _BUSY = _os.environ.get("BB_VIRTUAL_BUSY", "")
+    _REAL_P = _os.path.realpath(_P)
+
+    def _bb_busy():
+        try:
+            with open(_BUSY) as f:
+                pid = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return False
+        try:
+            _os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+
+    def _bb_patch_serial(module):
+        S = getattr(module, "Serial", None)
+        if S is None or getattr(S, "_bb_patched", False) or not _BUSY:
+            return
+        orig_readline = S.readline
+
+        def readline(self, *a, **k):
+            r = orig_readline(self, *a, **k)
+            if r.endswith(b"\n") or _os.path.realpath(str(getattr(self, "port", "") or "")) != _REAL_P:
+                return r
+            while not r.endswith(b"\n"):
+                busy = _bb_busy()
+                r += orig_readline(self, *a, **k)     # и ещё одно чтение сразу после конца команды
+                if not busy:
+                    break
+            return r
+        S.readline = readline
+        S._bb_patched = True
+
+    class _BBSerialFinder(_abc.MetaPathFinder):
+        """После импорта serial — подменить Serial.readline (см. выше)."""
+        def find_spec(self, name, path, target=None):
+            if name != "serial":
+                return None
+            _sys.meta_path.remove(self)
+            try:
+                spec = _util.find_spec(name)
+            finally:
+                _sys.meta_path.insert(0, self)
+            if spec is None or spec.loader is None:
+                return spec
+            orig_exec = spec.loader.exec_module
+
+            def exec_module(module):
+                orig_exec(module)
+                _bb_patch_serial(module)
+            spec.loader.exec_module = exec_module
+            return spec
+    if _BUSY:
+        _sys.meta_path.insert(0, _BBSerialFinder())
 '''
 
 
@@ -171,7 +232,7 @@ def shell_env(port: str | None, cwd: str, ws=None, real: bool = False) -> dict:
     """ws — среда (workspace.Workspace): тогда в PATH команды export_dir, mount_dir, real, …
     real — терминал настоящей установки: без подмены порта, в папке проекта."""
     env = dict(os.environ)
-    for k in ("BB_VIRTUAL_SERIAL", "BB_PORT", "BB_REAL"):
+    for k in ("BB_VIRTUAL_SERIAL", "BB_PORT", "BB_REAL", "BB_VIRTUAL_BUSY"):
         env.pop(k, None)
     if real:
         port = None
@@ -179,6 +240,8 @@ def shell_env(port: str | None, cwd: str, ws=None, real: bool = False) -> dict:
     if port:
         env["BB_VIRTUAL_SERIAL"] = port
         env["BB_PORT"] = port
+        from .vserial import busy_path
+        env["BB_VIRTUAL_BUSY"] = busy_path(port)
         pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = shim_dir() + (os.pathsep + pp if pp else "")
     # проект «импортирован»: его корень в PYTHONPATH, как при запуске из его папки

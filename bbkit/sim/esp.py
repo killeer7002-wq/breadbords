@@ -123,20 +123,38 @@ class VirtualESP32:
         return v
 
     def _advance_idle(self):
+        """Пауза между командами. Настоящая схема всё это время шумит, поэтому последние idle_noise_ms паузы
+        считаются мелким шагом с шумом (успевают установиться порог после set и фильтры), а более ранняя
+        часть паузы пропускается: схема в ней стационарна, меняются только медленные дрейфы.
+        idle_noise_ms = 0 — старый способ: вся пауза крупным шагом без шума (быстрее, но после неё
+        разделительные конденсаторы усилителей «забывают» шумовое смещение)."""
         eng = self.c.engine
         if self.idle == "wall":
             gap = time.monotonic() - self._last
         else:
             gap = float(self.idle) / 1000
         gap = min(gap, self.c.proj["idle_max_ms"] / 1000)
-        if gap > 0:
-            idt = self.c.proj["idle_dt_us"] * 1e-6
-            steps = int(gap / idt)
-            if steps:
-                eng.run(steps, dt=idt, noise=False)
-                self.counters["virtual_s"] += steps * idt
-            # шум снова «разогреть» мелким шагом: полоса усилителей ~100 кГц, 50 мкс хватает
-            eng.run(int(50e-6 / eng.dt) + 1)
+        if gap <= 0:
+            return
+        noisy = self.c.proj.get("idle_noise_ms", 0) / 1000
+        if noisy > 0:
+            fine = min(gap, noisy)
+            steps = max(1, int(fine / eng.dt))
+            skipped = max(gap - steps * eng.dt, 0.0)
+            if skipped:
+                eng.t += skipped
+                if eng.slow:
+                    eng._drift_step(skipped)
+            eng.run(steps)
+            self.counters["virtual_s"] += gap
+            return
+        idt = self.c.proj["idle_dt_us"] * 1e-6
+        steps = int(gap / idt)
+        if steps:
+            eng.run(steps, dt=idt, noise=False)
+            self.counters["virtual_s"] += steps * idt
+        # шум снова «разогреть» мелким шагом: полоса усилителей ~100 кГц, 50 мкс хватает
+        eng.run(int(50e-6 / eng.dt) + 1)
 
     def _record_outputs(self, T: float):
         """Досчитать T секунд мелким шагом, вернуть логические уровни выходов на каждом шаге (2 × шаги)."""
@@ -151,7 +169,7 @@ class VirtualESP32:
             g = V[:, 2] if self.gnd >= 0 else 0.0
             for j in range(2):
                 v = V[:, j] - g
-                d = digitize(v, self.p["gpio_vth"], self.p["gpio_hyst"], init=self.dig_state[j])
+                d = self.esp.digital(v, init=self.dig_state[j], rng=eng.rng)
                 self.dig_state[j] = int(d[-1])
                 out.append((j, d))
             left -= k
@@ -179,7 +197,12 @@ class VirtualESP32:
         if self.glitch_ns:
             k = max(1, int(round(self.glitch_ns * 1e-9 / self.c.engine.dt)))
             d = _deglitch(d, k)
-        return int(np.count_nonzero(np.diff(d.astype(np.int8))))
+        n = int(np.count_nonzero(np.diff(d.astype(np.int8))))
+        pb = self.p.get("pcnt_bounce_pct", 0)
+        if pb > 0 and n and self.glitch_ns < self.p.get("pcnt_bounce_ns", 20):
+            # дребезг короче шага модели: PCNT видит лишнюю пару фронтов на части переходов
+            n += 2 * int(self.c.engine.rng.binomial(n, min(pb / 200, 0.5)))
+        return n
 
     # ------------------------------------------------------------ команды
     def handle(self, line: str) -> list[str]:
@@ -236,8 +259,23 @@ class VirtualESP32:
             return ["PONG"]
         return [f"ERR {line}"]
 
-    def _period(self, dt_ns):
-        return max(dt_ns, self.p["loop_ns"]) * 1e-9
+    def _period(self, dt_ns, cap=False):
+        """Шаг опроса как у прошивки: без ожидания — время тела цикла, с ожиданием — не меньше тела
+        цикла с ожиданием (у настоящей ESP32 они разные, см. loop_wait_ns, cap_loop_ns, cap_wait_ns)."""
+        p = self.p
+        loop = p["loop_ns"]
+        if cap:
+            loop = p.get("cap_loop_ns") or loop
+            body = (p.get("cap_wait_ns") or loop) if dt_ns > 0 else loop
+        else:
+            body = (p.get("loop_wait_ns") or loop) if dt_ns > 0 else loop
+        return max(dt_ns, body) * 1e-9
+
+    def _late(self, N, dt_ns, dt_s):
+        """Счётчик late прошивки: шаг опоздал больше чем на половину dt (тело цикла длиннее dt)."""
+        if dt_ns <= 0 or N < 2:
+            return 0
+        return N - 1 if dt_s * 1e9 - dt_ns > dt_ns / 2 else 0
 
     def _meas(self, N, dt_ns):
         N = max(int(N), 0)
@@ -249,13 +287,13 @@ class VirtualESP32:
         f2 = int(np.count_nonzero(np.diff(b.astype(np.int8)))) if N > 1 else 0
         cyc = int(N * dt_s * 240e6)
         return (f"MEAS a={self.codes[0]} b={self.codes[1]} N={N} dt_ns={dt_ns} n1={n1} n2={n2} n11={n11} "
-                f"f1={f1} f2={f2} e1={self._edges(A)} e2={self._edges(B)} cyc={cyc} late=0 glitch={self.glitch_ns}")
+                f"f1={f1} f2={f2} e1={self._edges(A)} e2={self._edges(B)} cyc={cyc} late={self._late(N, dt_ns, dt_s)} glitch={self.glitch_ns}")
 
     def _cap(self, N, dt_ns):
         N = min(max(int(N), 0), self.capmax)
         if N == 0:
             return ["ERR nobuf"]
-        dt_s = self._period(dt_ns)
+        dt_s = self._period(dt_ns, cap=True)
         A, B = self._record_outputs(N * dt_s)
         a, b = self._samples(A, B, N, dt_s)
         s = (a | (b << 1)).astype(np.uint8)
@@ -263,7 +301,7 @@ class VirtualESP32:
         s = np.concatenate([s, np.zeros(pad, np.uint8)]).reshape(-1, 4)
         packed = (s[:, 0] | (s[:, 1] << 2) | (s[:, 2] << 4) | (s[:, 3] << 6)).astype(np.uint8)
         hexs = packed.tobytes().hex()
-        lines = [f"CAP a={self.codes[0]} b={self.codes[1]} N={N} dt_ns={dt_ns} cyc={int(N * dt_s * 240e6)} late=0 "
+        lines = [f"CAP a={self.codes[0]} b={self.codes[1]} N={N} dt_ns={dt_ns} cyc={int(N * dt_s * 240e6)} late={self._late(N, dt_ns, dt_s)} "
                  f"e1={self._edges(A)} e2={self._edges(B)} glitch={self.glitch_ns}"]
         lines += [hexs[i:i + 128] for i in range(0, len(hexs), 128)]
         lines.append("END")
@@ -283,7 +321,8 @@ class VirtualESP32:
         rng = eng.rng
         for j in range(2):
             v = float(np.mean(V[:, j] - g)) * 1000
-            v = v * p["adc_gain"] + p["adc_offset_mv"] + rng.normal(0, p["adc_noise_mv"] / math.sqrt(n))
+            v = v * p["adc_gain"] + p["adc_offset_mv"] + self.esp.adc_error_mv(v) \
+                + rng.normal(0, p["adc_noise_mv"] / math.sqrt(n))
             out.append(max(0, int(round(100 * v))))
         return f"VD a={self.codes[0]} b={self.codes[1]} mvA_x100={out[0]} mvB_x100={out[1]} n={n}"
 

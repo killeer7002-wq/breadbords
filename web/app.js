@@ -32,6 +32,8 @@ const st = {
   eff: null,             // макетка с применённым вариантом (её и правим в режиме варианта)
   fromInst: null,        // из какого экземпляра открыта макетка
   files: [],
+  dirs: [],              // свои папки (и пустые)
+  curDir: "",            // последняя выбранная папка: туда предлагаются новые файлы
 };
 let sel = {};            // {inst} | {port} | {link} | {part} | {bport}
 let tool = { type: "select" };  // select | place | port | connect
@@ -195,7 +197,7 @@ function fixSel() {
 let renderSeq = 0, renderTimer = null;
 function refresh() {
   document.body.dataset.mode = st.mode;
-  renderTop(); renderLeft(); renderInspector();
+  renderTop(); renderLeft(); renderInspector(); renderLayerBar();
   clearTimeout(renderTimer); renderTimer = setTimeout(renderCanvas, 25);
 }
 async function renderCanvas() {
@@ -230,6 +232,7 @@ function decorate() {
   c.querySelectorAll(".port").forEach((g) => g.classList.toggle("sel", g.dataset.port === sel.port || (st.mode === "board" && g.dataset.port?.split(".")[1] === sel.bport)));
   if (tool.type === "place" || tool.type === "port") for (const h of tool.picked || []) c.querySelector(`.hole[data-h="${h}"]`)?.classList.add("picked");
   if (tool.type === "connect" && tool.first) c.querySelector(`.port[data-port="${CSS.escape(tool.first)}"]`)?.classList.add("first");
+  applyLayer();
 }
 function highlight({ net = null, ports = [] } = {}) {
   const c = $("#canvas");
@@ -282,36 +285,99 @@ function renderTop() {
 async function loadFiles() {
   try {
     const r = await api("/api/files");
-    st.files = r.files; $("#dirInput").value = r.dir;
-  } catch (e) { st.files = []; }
+    st.files = r.files; st.dirs = r.dirs || []; $("#dirInput").value = r.dir;
+  } catch (e) { st.files = []; st.dirs = []; }
   renderLeft();
+}
+const baseName = (p) => p.split("/").pop();
+function fileLi(f, depth) {
+  const isOpen = f.kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
+  const li = el("li", { class: (isOpen ? "sel" : "") + (isEx(f.path) ? " example" : ""), title: f.path, onclick: () => openFile(f.path),
+    style: depth ? `padding-left:${6 + depth * 14}px` : undefined },
+    el("span", { class: "fname" }, isEx(f.path) ? f.path.slice(EX.length) : depth >= 0 && !isEx(f.path) ? baseName(f.path) : f.path), el("span", { class: "muted" }, f.title));
+  const acts = el("span", { class: "acts" });
+  if (f.kind === "board" && st.schematic) acts.append(el("button", { class: "mini", title: isEx(f.path) ? "скопировать пример в мои проекты и добавить экземпляр в схему" : "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
+  if (!isEx(f.path)) {
+    acts.append(el("button", { class: "mini", title: "переименовать или перенести (ссылки в схемах обновятся). Файл можно и перетащить на папку", onclick: (e) => { e.stopPropagation(); renameFile(f.path, f.kind); } }, "✎"));
+    li.draggable = true;
+    li.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/bb-path", f.path); e.dataTransfer.effectAllowed = "move"; });
+  }
+  if (acts.childNodes.length) li.append(acts);
+  return li;
+}
+// перетаскивание файла/папки на папку (или на «Мои проекты» — в корень)
+function dropTarget(li, dir) {
+  li.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("text/bb-path")) { e.preventDefault(); li.classList.add("drop"); } });
+  li.addEventListener("dragleave", () => li.classList.remove("drop"));
+  li.addEventListener("drop", (e) => {
+    e.preventDefault(); li.classList.remove("drop");
+    const from = e.dataTransfer.getData("text/bb-path");
+    if (!from || dirname(from) === dir || from === dir || dir.startsWith(from + "/")) return;
+    applyRename(from, joinPath(dir, baseName(from)));
+  });
+}
+function renderTree(fl, own) {
+  const dirs = new Set(st.dirs);
+  for (const f of own) { let d = dirname(f.path); while (d) { dirs.add(d); d = dirname(d); } }
+  const open = JSON.parse(localStorage.getItem("bb.left.dirs") || "{}");
+  const byName = (a, b) => a.localeCompare(b, "ru");
+  const countIn = (d) => own.filter((f) => f.path.startsWith(d + "/")).length;
+  const walk = (dir, depth) => {
+    const subs = [...dirs].filter((d) => dirname(d) === dir).sort(byName);
+    for (const d of subs) {
+      const closed = open[d] === false, n = countIn(d), empty = !n && ![...dirs].some((x) => x.startsWith(d + "/"));
+      const li = el("li", { class: "dir" + (closed ? " collapsed" : "") + (st.curDir === d ? " cur" : ""), title: d, style: `padding-left:${6 + depth * 14}px`,
+        onclick: () => { open[d] = closed; localStorage.setItem("bb.left.dirs", JSON.stringify(open)); st.curDir = d; renderLeft(); } },
+        el("span", { class: "fname" }, baseName(d)), el("span", { class: "count" }, n ? String(n) : ""),
+        el("span", { class: "acts" },
+          el("button", { class: "mini", title: "новая папка внутри", onclick: (e) => { e.stopPropagation(); newFolder(d); } }, "+"),
+          el("button", { class: "mini", title: "переименовать или перенести папку (ссылки в схемах обновятся)", onclick: (e) => { e.stopPropagation(); renameFile(d, "dir"); } }, "✎"),
+          empty ? el("button", { class: "mini", title: "удалить пустую папку", onclick: (e) => { e.stopPropagation(); removeFolder(d); } }, "✕") : null));
+      li.draggable = true;
+      li.addEventListener("dragstart", (e) => { e.stopPropagation(); e.dataTransfer.setData("text/bb-path", d); e.dataTransfer.effectAllowed = "move"; });
+      dropTarget(li, d);
+      fl.append(li);
+      if (!closed) walk(d, depth + 1);
+    }
+    const files = own.filter((f) => dirname(f.path) === dir);
+    for (const k of ["schematic", "board"]) for (const f of files.filter((x) => x.kind === k).sort((a, b) => byName(a.path, b.path))) fl.append(fileLi(f, depth));
+  };
+  walk("", 0);
+}
+async function newFolder(parent = "") {
+  const name = prompt(parent ? `Новая папка в ${parent}:` : "Новая папка (можно с вложенными: проект/макетки):", "");
+  if (!name || !name.trim()) return;
+  try { const r = await api("/api/mkdir", { path: joinPath(parent, name.trim()) }); st.curDir = r.path; await loadFiles(); }
+  catch (e) { alert("Не создалась: " + e.message); }
+}
+async function removeFolder(d) {
+  try { await api("/api/rmdir", { path: d }); if (st.curDir === d) st.curDir = dirname(d); await loadFiles(); }
+  catch (e) { alert("Не удалилась: " + e.message); }
 }
 function renderLeft() {
   const fl = $("#fileList"); fl.innerHTML = "";
   const own = st.files.filter((x) => !isEx(x.path)), ex = st.files.filter((x) => isEx(x.path));
-  const groups = [["sch", "Схемы", own.filter((x) => x.kind === "schematic")], ["boards", "Макетки", own.filter((x) => x.kind === "board")],
-    ["examples", "Примеры (только чтение)", [...ex.filter((x) => x.kind === "schematic"), ...ex.filter((x) => x.kind === "board")]]];
-  // группы файлов сворачиваются кликом по заголовку; примеры свёрнуты, пока не открыли сами
+  // группы сворачиваются кликом по заголовку; примеры свёрнуты, пока есть свои файлы
   const fold = JSON.parse(localStorage.getItem("bb.left.groups") || "{}");
   const isClosed = (key) => (key in fold ? fold[key] : key === "examples" && own.length > 0);
-  if (!own.length) fl.append(el("li", { class: "muted empty" }, "Своих файлов пока нет: создайте схему или макетку кнопками сверху, или откройте пример и нажмите «Копировать в мои проекты»."));
-  for (const [key, title, list] of groups) {
-    if (!list.length) continue;
+  const groupLi = (key, title, count, extra = []) => {
     const closed = isClosed(key);
-    fl.append(el("li", { class: "group fgroup" + (closed ? " collapsed" : ""), title: "свернуть / развернуть",
+    return el("li", { class: "group fgroup" + (closed ? " collapsed" : ""), title: "свернуть / развернуть",
       onclick: () => { fold[key] = !closed; localStorage.setItem("bb.left.groups", JSON.stringify(fold)); renderLeft(); } },
-      title, el("span", { class: "count" }, String(list.length))));
-    if (closed) continue;
-    for (const f of list) {
-      const isOpen = f.kind === "schematic" ? f.path === st.schPath : st.mode === "board" && boardFilePath(st.ref) === f.path;
-      const li = el("li", { class: (isOpen ? "sel" : "") + (isEx(f.path) ? " example" : ""), title: f.path, onclick: () => openFile(f.path) },
-        el("span", { class: "fname" }, isEx(f.path) ? f.path.slice(EX.length) : f.path), el("span", { class: "muted" }, f.title));
-      const acts = el("span", { class: "acts" });
-      if (f.kind === "board" && st.schematic) acts.append(el("button", { class: "mini", title: isEx(f.path) ? "скопировать пример в мои проекты и добавить экземпляр в схему" : "добавить экземпляр в схему", onclick: (e) => { e.stopPropagation(); addInstance(f.path); } }, "+ в схему"));
-      if (!isEx(f.path)) acts.append(el("button", { class: "mini", title: "переименовать или перенести в другую папку (ссылки в схемах обновятся)", onclick: (e) => { e.stopPropagation(); renameFile(f.path, f.kind); } }, "✎"));
-      if (acts.childNodes.length) li.append(acts);
-      fl.append(li);
-    }
+      title, el("span", { class: "count" }, String(count)), ...extra);
+  };
+  // ---- свои файлы: дерево папок
+  const rootLi = groupLi("own", "Мои проекты", own.length, [el("span", { class: "acts" },
+    el("button", { class: "mini", title: "новая папка" + (st.curDir ? ` (в ${st.curDir})` : ""), onclick: (e) => { e.stopPropagation(); newFolder(st.curDir); } }, "+ папка"))]);
+  dropTarget(rootLi, "");
+  fl.append(rootLi);
+  if (!own.length && !st.dirs.length) fl.append(el("li", { class: "muted empty" }, "Своих файлов пока нет: создайте схему или макетку кнопками сверху, или откройте пример и нажмите «Копировать в мои проекты»."));
+  if (!isClosed("own")) renderTree(fl, own);
+  // ---- примеры: плоский список
+  const exList = [...ex.filter((x) => x.kind === "schematic"), ...ex.filter((x) => x.kind === "board")];
+  if (exList.length) {
+    fl.append(groupLi("examples", "Примеры (только чтение)", exList.length));
+    if (!isClosed("examples")) for (const f of exList) fl.append(fileLi(f, 0));
   }
   const sch = $("#schPanel"); sch.hidden = !st.schematic;
   if (!st.schematic) return;
@@ -345,7 +411,7 @@ async function openFile(path) {
   if (st.dirty.size && !confirm("Есть несохранённые изменения. Открыть другой файл без сохранения?")) return;
   try {
     const r = await api("/api/file?path=" + encodeURIComponent(path));
-    undoStack = []; redoStack = []; st.dirty = new Set();
+    undoStack = []; redoStack = []; st.dirty = new Set(); st.layer = null;
     if (r.kind === "schematic") {
       st.schematic = r.data; st.schPath = r.path; st.boards = r.boards; st.mode = "schematic"; st.ref = null;
       if (r.errors?.length) alert(r.errors.join("\n"));
@@ -373,39 +439,44 @@ async function copyOpenExample(ask = true) {
   return true;
 }
 // переименование / перенос файла; сервер сам обновляет ссылки на макетку во всех схемах
+// переименование / перенос файла или папки; сервер сам обновляет ссылки на макетки во всех схемах
 async function renameFile(path, kind) {
   if (isEx(path)) return;
-  if (st.dirty.size) {
-    if (!confirm("Есть несохранённые изменения. Сохранить их и переименовать файл?")) return;
-    await saveAll(); if (st.dirty.size) return;
-  }
-  const suf = kind === "board" ? ".board.json" : kind === "schematic" ? ".schematic.json" : ".json";
-  const cur = path.endsWith(suf) ? path.slice(0, -suf.length) : path;
-  let to = prompt(`Новое имя (можно с папкой, например boards/${cur.split("/").pop()}).\nОкончание ${suf} добавится само.`, cur);
+  const suf = kind === "board" ? ".board.json" : kind === "schematic" ? ".schematic.json" : kind === "dir" ? "" : ".json";
+  const cur = suf && path.endsWith(suf) ? path.slice(0, -suf.length) : path;
+  const what = kind === "dir" ? "папки" : "файла";
+  let to = prompt(`Новое имя ${what} (можно с папкой, например ${kind === "dir" ? "проекты/" : "boards/"}${baseName(cur)}).` + (suf ? `\nОкончание ${suf} добавится само.` : ""), cur);
   if (to === null) return;
   to = to.trim().replace(/^\/+|\/+$/g, "");
   if (!to || to === cur || to === path) return;
+  return applyRename(path, to);
+}
+async function applyRename(path, to) {
+  if (st.dirty.size) {
+    if (!confirm("Есть несохранённые изменения. Сохранить их и перенести?")) return;
+    await saveAll(); if (st.dirty.size) return;
+  }
   let r;
-  try { r = await api("/api/rename", { from: path, to }); } catch (e) { alert("Не переименовалось: " + e.message); return; }
-  // открытое в редакторе — на новое имя
+  try { r = await api("/api/rename", { from: path, to }); } catch (e) { alert("Не перенеслось: " + e.message); return; }
+  const mapP = (p) => (p === path ? r.path : p && p.startsWith(path + "/") ? r.path + p.slice(path.length) : p);
+  if (st.curDir === path || st.curDir.startsWith(path + "/")) st.curDir = mapP(st.curDir);
+  // открытое в редакторе — на новое место
   undoStack = []; redoStack = [];
   if (st.schematic && st.schPath) {
     const wasRef = st.mode === "board" ? boardFilePath(st.ref) : null;
-    const schPath = st.schPath === path ? r.path : st.schPath;
     try {
-      const o = await api("/api/file?path=" + encodeURIComponent(schPath));
+      const o = await api("/api/file?path=" + encodeURIComponent(mapP(st.schPath)));
       st.schematic = o.data; st.schPath = o.path; st.boards = o.boards;
       if (st.mode === "board") {
-        const full = wasRef === path ? r.path : wasRef;
-        st.ref = relPath(dirname(st.schPath), full);
+        st.ref = relPath(dirname(st.schPath), mapP(wasRef));
         if (!st.boards[st.ref]) backToSchematic();
       }
-    } catch (e) { alert("Переименовано, но схема не перечиталась: " + e.message); }
-  } else if (st.mode === "board" && st.ref === path) {
-    st.boards = { [r.path]: st.boards[path] }; st.ref = r.path;
+    } catch (e) { alert("Перенесено, но схема не перечиталась: " + e.message); }
+  } else if (st.mode === "board" && st.ref && mapP(st.ref) !== st.ref) {
+    const nr = mapP(st.ref); st.boards = { [nr]: st.boards[st.ref] }; st.ref = nr;
   }
   persist(); await loadFiles(); refresh();
-  $("#savedAs").textContent = `переименовано в ${r.path}` + (r.updated?.length ? ` · обновлены ссылки в схемах: ${r.updated.length}` : "");
+  $("#savedAs").textContent = `перенесено в ${r.path}` + (r.updated?.length ? ` · обновлены ссылки в схемах: ${r.updated.length}` : "");
 }
 async function addInstance(filePath) {
   if (isEx(st.schPath) && !(await copyOpenExample())) return;
@@ -440,7 +511,7 @@ function rotateBoard(delta) {
 }
 function openBoard(ref, variant = null, fromInst = null) {
   if (!st.boards[ref]) return alert("Нет файла макетки " + ref);
-  st.mode = "board"; st.ref = ref; st.fromInst = fromInst;
+  st.mode = "board"; st.ref = ref; st.fromInst = fromInst; st.layer = null;
   st.variant = variant && findVariant(st.boards[ref], variant) ? variant : null;
   st.eff = st.variant ? applyVariant(st.boards[ref], st.variant) : null;
   persist(); resetView(); refresh();
@@ -451,7 +522,7 @@ async function saveAll() {
   try {
     if (st.schematic && (!st.schPath || st.dirty.has("#schematic"))) {
       if (!st.schPath) {
-        const p = prompt("Сохранить схему в папку проектов как:", slug(st.schematic.name) + ".schematic.json");
+        const p = prompt("Сохранить схему в папку проектов как:", joinPath(st.curDir || "", slug(st.schematic.name) + ".schematic.json"));
         if (!p) return; st.schPath = p.endsWith(".json") ? p : p + ".schematic.json";
       }
       await api("/api/file", { path: st.schPath, data: st.schematic });
@@ -578,7 +649,7 @@ function newSchematic() {
   undoStack = []; persist(); resetView(); refresh();
 }
 function newBoard() {
-  const name = prompt("Имя файла новой макетки (в папке проектов):", "boards/new.board.json");
+  const name = prompt("Имя файла новой макетки (в папке проектов):", joinPath(st.curDir || (st.schPath ? dirname(st.schPath) : ""), "boards/new.board.json"));
   if (!name) return;
   const path = name.endsWith(".json") ? name : name + ".board.json";
   const id = slug(path.split("/").pop().replace(/\.board\.json$|\.json$/, ""));
@@ -1324,9 +1395,85 @@ async function downloadSheet() {
 }
 const ctx = () => (st.mode === "board" ? { board: curBoard() } : { schematic: st.schematic, boards: st.boards });
 async function downloadView() {
-  const r = st.mode === "board" ? await api("/api/render", { mode: "sheet", board: curBoard(), panels: "single" })
-    : await api("/api/render", { mode: "schematic", schematic: st.schematic, boards: st.boards });
-  download(`${slug(st.mode === "board" ? curBoard().id : st.schematic.name)}.svg`, r.svg, "image/svg+xml");
+  if (st.mode === "board") return downloadBoardSvg();
+  const r = await api("/api/render", { mode: "schematic", schematic: st.schematic, boards: st.boards });
+  download(`${slug(st.schematic.name)}.svg`, r.svg, "image/svg+xml");
+}
+// ------------------------------------------------------------------ слои сборки
+// слой = одинаковые детали (провода, резисторы…), в порядке сборки; метки видны всегда
+function boardLayers(b = curBoard()) {
+  const parts = b?.parts || [];
+  return (LIB.assembly_layers || []).map((l) => ({ ...l, parts: parts.filter((p) => l.kinds.includes(p.kind)).map((p) => p.id) })).filter((l) => l.parts.length);
+}
+function setLayer(n) {
+  const lays = boardLayers();
+  st.layer = n === null || !lays.length ? null : Math.max(0, Math.min(lays.length - 1, n));
+  renderLayerBar(); applyLayer();
+}
+function applyLayer() {
+  const c = $("#canvas"), lays = st.mode === "board" ? boardLayers() : [];
+  const idx = {}; lays.forEach((l, n) => l.parts.forEach((id) => (idx[id] = n)));
+  const cur = st.layer;
+  c.querySelectorAll(".part").forEach((g) => {
+    const n = idx[g.dataset.p], on = cur !== null && cur !== undefined && n !== undefined;
+    g.classList.toggle("lay-dim", on && n < cur);
+    g.classList.toggle("lay-hide", on && n > cur);
+  });
+}
+function renderLayerBar() {
+  let bar = $("#layerBar");
+  if (!bar) { bar = el("div", { id: "layerBar", class: "floating" }); $("#canvasWrap").append(bar); }
+  const lays = st.mode === "board" ? boardLayers() : [];
+  if (st.layer != null && st.layer >= lays.length) st.layer = lays.length ? lays.length - 1 : null;
+  bar.hidden = lays.length < 1; bar.innerHTML = "";
+  if (bar.hidden) return;
+  const cur = st.layer;
+  bar.append(el("span", { class: "muted lb-title", title: "Сборка по слоям: выбранный слой ярко, уже поставленные — бледно, следующих ещё нет" }, "Слои"),
+    el("button", { class: "icon ghost", title: "предыдущий слой ( , )", disabled: cur === null || cur === 0 ? "" : undefined, onclick: () => setLayer(cur === null ? 0 : cur - 1) }, "◀"),
+    el("button", { class: "ghost" + (cur === null ? " on" : ""), title: "все детали", onclick: () => setLayer(null) }, "Все"),
+    ...lays.map((l, n) => el("button", { class: "ghost" + (cur === n ? " on" : "") + (cur !== null && n < cur ? " done" : ""), title: `${l.title}: ${l.parts.join(", ")}`, onclick: () => setLayer(n) },
+      `${n + 1}. ${l.title}`, el("span", { class: "count" }, String(l.parts.length)))),
+    el("button", { class: "icon ghost", title: "следующий слой ( . )", disabled: cur === lays.length - 1 ? "" : undefined, onclick: () => setLayer(cur === null ? 0 : cur + 1) }, "▶"));
+}
+// SVG макетки: спрашиваем, целиком или по слоям
+function askSvgMode() {
+  return new Promise((resolve) => {
+    const lays = boardLayers(), n = lays.length;
+    const close = (v) => { box.remove(); document.removeEventListener("keydown", esc, true); resolve(v); };
+    const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(null); } };
+    const opt = (v, title, sub) => el("button", { class: "svgopt", onclick: () => close(v) }, el("b", {}, title), el("span", { class: "muted small" }, sub));
+    const box = el("div", { class: "modal", onclick: (e) => { if (e.target === box) close(null); } },
+      el("div", { class: "modal-card svgask", role: "dialog" },
+        el("div", { class: "modal-head" }, el("b", {}, "Сохранить SVG макетки по слоям?")),
+        el("div", { class: "svgopts" },
+          opt("layers", "По слоям — один лист", n ? `${n} слоёв сборки (${lays.map((l) => l.title.toLowerCase()).join(", ")}) + «всё вместе», со спецификацией` : "слоёв нет"),
+          opt("files", "По слоям — файл на каждый слой", `${n + 1} файлов: слой ярко, уже собранные бледно`),
+          st.layer != null ? opt("current", `Только текущий слой: ${st.layer + 1}. ${lays[st.layer]?.title}`, "как сейчас на экране") : null,
+          opt("single", "Целиком", "вся макетка одной картинкой, со спецификацией")),
+        el("div", { class: "row", style: "justify-content:flex-end" }, el("button", { onclick: () => close(null) }, "Отмена"))));
+    document.body.append(box); document.addEventListener("keydown", esc, true);
+    box.querySelector(".svgopt")?.focus();
+  });
+}
+async function downloadBoardSvg() {
+  const b = curBoard(); if (!b) return;
+  const how = boardLayers().length ? await askSvgMode() : "single";
+  if (!how) return;
+  const rotation = boardRot(), name = slug(b.id || "board");
+  const get = (panels) => api("/api/render", { mode: "sheet", board: b, panels, rotation }).then((r) => r.svg);
+  try {
+    if (how === "single") download(`${name}.svg`, await get("single"), "image/svg+xml");
+    else if (how === "layers") download(`${name}_слои.svg`, await get("layers"), "image/svg+xml");
+    else if (how === "current") download(`${name}_слой${st.layer + 1}.svg`, await get(`layer:${st.layer + 1}`), "image/svg+xml");
+    else {
+      const lays = boardLayers();
+      for (let n = 1; n <= lays.length + 1; n++) {
+        const t = n <= lays.length ? slug(lays[n - 1].key) : "all";
+        download(`${name}_${n}_${t}.svg`, await get(`layer:${n}`), "image/svg+xml");
+        await new Promise((r) => setTimeout(r, 250));  // браузеры не любят пачку скачиваний разом
+      }
+    }
+  } catch (e) { alert("Не сохранилось: " + e.message); }
 }
 
 // ------------------------------------------------------------------ запуск
@@ -1368,6 +1515,12 @@ async function init() {
     if (st.mode === "schematic" && sel.inst && k === "v") {
       const i = inst(sel.inst), n = VIEWS.findIndex((x) => x[0] === (i.view || "full"));
       changeSch(() => (i.view = VIEWS[(n + (e.shiftKey ? VIEWS.length - 1 : 1)) % VIEWS.length][0]));
+    }
+    if (st.mode === "board" && !e.ctrlKey && !e.metaKey && (e.code === "Comma" || e.code === "Period")) {
+      // , и . (Б и Ю) — слои сборки назад/вперёд; за первым и последним — «все»
+      const n = boardLayers().length, cur = st.layer;
+      if (n) { e.preventDefault(); setLayer(e.code === "Period" ? (cur === null ? 0 : cur + 1 >= n ? null : cur + 1) : (cur === null ? n - 1 : cur === 0 ? null : cur - 1)); }
+      return;
     }
     if (st.mode === "schematic" && sel.inst && k === "r") { const i = inst(sel.inst); changeSch(() => (i.rotation = (i.rotation + (e.shiftKey ? 270 : 90)) % 360)); }
     if (e.key === "Delete" || e.key === "Backspace") {

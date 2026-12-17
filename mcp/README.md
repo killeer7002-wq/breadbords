@@ -35,7 +35,7 @@ claude mcp add breadboard -- python3 /home/egor/p-bit/tools/breadboard/mcp/serve
 }
 ```
 
-Проверка: `claude mcp list` или `/mcp` внутри Claude Code — должен быть `breadboard` и 31 инструмент `bb_*`.
+Проверка: `claude mcp list` или `/mcp` внутри Claude Code — должен быть `breadboard` и 33 инструмента `bb_*`.
 
 ### Claude Desktop
 
@@ -93,7 +93,7 @@ python3 tools/breadboard/mcp/server.py [--dir ПАПКА_ПРОЕКТОВ] [--bb
 | `bb_connect`, `bb_disconnect` | связи: одиночные (from/to) и множественные шины (name + ends) |
 | `bb_set_variant`, `bb_remove_variant`, `bb_detach_variant` | варианты макетки (только отличия); выделить вариант в свой файл |
 | `bb_copy_example` | скопировать пример `@examples/…` в проекты (примеры читаются всеми инструментами, но не правятся) |
-| `bb_rename` | переименовать/перенести файл, ссылки в схемах обновляются |
+| `bb_rename`, `bb_mkdir`, `bb_rmdir` | переименовать/перенести файл или папку (ссылки в схемах обновляются); создать папку; удалить пустую |
 | `bb_save_file` | записать файл целиком (крупные правки) |
 | `bb_undo` | откатить последнюю правку файла (в пределах сессии сервера) |
 

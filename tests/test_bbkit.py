@@ -309,6 +309,42 @@ class TestRename(unittest.TestCase):
                 S.rename_file(st, "@examples/boards/pbit1.board.json", "x")
 
 
+class TestFolders(unittest.TestCase):
+    def test_folders(self):
+        import json
+        from bbkit import server as S
+        with tempfile.TemporaryDirectory() as d:
+            st = S.State(Path(d))
+            S.copy_example(st, "@examples/two_pbits.schematic.json")
+            S.make_dir(st, "lab/empty")
+            self.assertIn("lab/empty", S.list_dirs(st))
+            with self.assertRaises(ValueError):
+                S.make_dir(st, "lab/empty")
+            # папку с макетками — в другое место: ссылки снаружи обновляются
+            r = S.rename_file(st, "two_pbits/boards", "lib/boards")
+            self.assertEqual(r["kind"], "dir")
+            self.assertEqual(r["updated"], ["two_pbits/two_pbits.schematic.json"])
+            s, b, _ = M.load_any(Path(d) / "two_pbits/two_pbits.schematic.json")
+            self.assertEqual(len(b), 2)
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            # папку со схемой — внутрь другой: её пути пересчитываются
+            S.rename_file(st, "two_pbits", "lab/two")
+            s, b, _ = M.load_any(Path(d) / "lab/two/two_pbits.schematic.json")
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            self.assertIn("../../lib/boards/pbit1.board.json", {i["board"] for i in s["instances"]})
+            # файл в папку перетаскиванием = rename с путём
+            S.rename_file(st, "lib/boards/esp32.board.json", "lab/empty/esp32")
+            s, b, _ = M.load_any(Path(d) / "lab/two/two_pbits.schematic.json")
+            self.assertTrue(M.validate_schematic(s, b).ok)
+            with self.assertRaises(ValueError):
+                S.rename_file(st, "lab", "lab/inner")
+            with self.assertRaises(ValueError):
+                S.remove_dir(st, "lab/empty")       # не пустая
+            S.make_dir(st, "tmp1")
+            S.remove_dir(st, "tmp1")
+            self.assertNotIn("tmp1", S.list_dirs(st))
+
+
 class TestOrientation(unittest.TestCase):
     def test_orientation(self):
         from bbkit import render as R
@@ -324,6 +360,23 @@ class TestOrientation(unittest.TestCase):
         self.assertEqual(size(R.render_board_interactive({**b, "orientation": 90}, rotation=0)), (w0, h0))
         s, bs = M.single_board_schematic({**b, "orientation": 45})
         self.assertTrue(any("ориентация" in e for e in M.validate_schematic(s, bs).errors))
+
+
+class TestAssemblyLayers(unittest.TestCase):
+    def test_layers(self):
+        from bbkit import render as R
+        b = M.normalize_board(M.load_json(ROOT / "examples/boards/pbit2.board.json"))
+        lays = M.assembly_layers(b)
+        self.assertEqual([l["key"] for l in lays][:2], ["wires", "resistors"])
+        self.assertEqual(sum(len(l["parts"]) for l in lays), len([p for p in b["parts"] if p["kind"] != "tag"]))
+        sheet = R.render_board_sheet(b, "layers")
+        for n, l in enumerate(lays):
+            self.assertIn(f"{n + 1}. {l['title']}", sheet)
+        self.assertIn("Всё вместе", sheet)
+        one = R.render_board_sheet(b, "layer:2")       # провода бледно, резисторы ярко, остального нет
+        self.assertEqual(one.count('opacity="0.22"'), len(lays[0]["parts"]))
+        self.assertLess(len(one), len(R.render_board_sheet(b, f"layer:{len(lays) + 1}")))
+        self.assertIn("1. Микросхемы", R.render_board_sheet(b, "classic"))
 
 
 class TestWideEsp(unittest.TestCase):

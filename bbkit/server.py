@@ -137,72 +137,125 @@ def _relref(from_dir: Path, target: Path) -> str:
     return Path(os.path.relpath(target, from_dir)).as_posix()
 
 
+def _write_json(p: Path, d: dict):
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def _own_schematics(state: "State") -> list:
+    """Все схемы своей папки проектов: [(путь, данные)] (примеры не трогаем)."""
+    ex = EXAMPLES_DIR.resolve()
+    out = []
+    for sp in sorted(state.dir.rglob("*.json")):
+        if ex in sp.parents or not sp.is_file() or any(x.startswith(".") for x in sp.relative_to(state.dir).parts):
+            continue
+        try:
+            sd = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if M.file_kind(sd) == "schematic":
+            out.append((sp.resolve(), sd))
+    return out
+
+
 def rename_file(state: "State", frm: str, to: str) -> dict:
-    """Переименовывает (или переносит) макетку/схему в папке проектов.
-    Ссылки на макетку во всех схемах папки проектов обновляются; у перенесённой
-    схемы пересчитываются её собственные относительные ссылки. Ничего не перезаписывает."""
-    frm, to = str(frm).strip(), str(to).strip().strip("/")
+    """Переименовывает или переносит файл (макетку/схему) или целую папку внутри папки проектов.
+    Ссылки instance.board во всех схемах обновляются: и на перенесённые макетки, и у перенесённых схем
+    (их относительные пути пересчитываются от нового места). Ничего не перезаписывает."""
+    frm, to = str(frm).strip().strip("/"), str(to).strip().strip("/")
     if not frm or not to:
-        raise ValueError("не задано имя файла")
+        raise ValueError("не задано имя")
     if is_example(frm) or is_example(to):
         raise PermissionError("примеры переименовать нельзя — сначала скопируйте в свои проекты")
     src = state.safe(frm, write=True)
-    if not src.is_file():
-        raise ValueError(f"нет такого файла: {frm}")
-    suf = _suffix(src.name)
-    if suf and not to.endswith(".json"):
-        to += suf
-    elif not to.endswith(".json"):
-        to += ".json"
+    if src == state.dir:
+        raise ValueError("нельзя переносить саму папку проектов")
+    is_dir = src.is_dir()
+    if not is_dir and not src.is_file():
+        raise ValueError(f"нет такого файла или папки: {frm}")
+    kind = "dir"
+    if not is_dir:
+        suf = _suffix(src.name)
+        if suf and not to.endswith(".json"):
+            to += suf
+        elif not to.endswith(".json"):
+            to += ".json"
+        kind = M.file_kind(json.loads(src.read_text(encoding="utf-8")))
+        if kind not in ("board", "schematic"):
+            raise M.ProjectError("переименовывать можно только макетку или схему")
     dst = state.safe(to, write=True)
     if dst == src:
-        return {"path": state.rel(src), "kind": "", "updated": [], "moved": False}
+        return {"path": state.rel(src), "from": frm, "kind": kind, "updated": [], "moved": False}
     if dst.exists():
-        raise ValueError(f"файл уже есть: {state.rel(dst)}")
-    data = json.loads(src.read_text(encoding="utf-8"))
-    kind = M.file_kind(data)
-    if kind not in ("board", "schematic"):
-        raise M.ProjectError("переименовывать можно только макетку или схему")
+        raise ValueError(f"уже есть: {state.rel(dst)}")
+    if is_dir and src in dst.parents:
+        raise ValueError("папку нельзя перенести внутрь неё самой")
+
+    def moved(p: Path) -> Path:
+        return dst / p.relative_to(src) if (p == src or src in p.parents) else p
+
     updated = []
-
-    def write(p: Path, d: dict):
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        tmp.replace(p)
-
     with state.lock:
+        schems = _own_schematics(state)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if kind == "schematic" and dst.parent != src.parent:
-            # относительные ссылки на макетки — от новой папки схемы
-            for i in data.get("instances", []) or []:
+        shutil.move(str(src), str(dst))
+        for old_sp, sd in schems:
+            new_sp = moved(old_sp)
+            changed = False
+            for i in sd.get("instances", []) or []:
                 ref = i.get("board")
-                if isinstance(ref, str) and ref != "_self":
-                    i["board"] = _relref(dst.parent, (src.parent / ref).resolve())
-            write(dst, data)
-            src.unlink()
-        else:
-            src.rename(dst)
-        if kind == "board":
-            for sp in sorted(state.dir.rglob("*.json")):
-                if sp.name.endswith(".tmp") or not sp.is_file():
+                if not isinstance(ref, str) or ref == "_self":
                     continue
-                try:
-                    sd = json.loads(sp.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
+                t_old = (old_sp.parent / ref).resolve()
+                t_new = moved(t_old)
+                if t_new == t_old and new_sp == old_sp:
                     continue
-                if M.file_kind(sd) != "schematic":
-                    continue
-                changed = False
-                for i in sd.get("instances", []) or []:
-                    ref = i.get("board")
-                    if isinstance(ref, str) and ref != "_self" and (sp.parent / ref).resolve() == src:
-                        i["board"] = _relref(sp.parent, dst)
-                        changed = True
-                if changed:
-                    write(sp, sd)
-                    updated.append(state.rel(sp))
-    return {"path": state.rel(dst), "from": frm, "kind": kind,
-            "updated": updated, "moved": dst.parent != src.parent}
+                nref = _relref(new_sp.parent, t_new)
+                if nref != ref:
+                    i["board"] = nref
+                    changed = True
+            if changed:
+                _write_json(new_sp, sd)
+                if is_dir or new_sp != dst:
+                    updated.append(state.rel(new_sp))
+    return {"path": state.rel(dst), "from": frm, "kind": kind, "updated": updated, "moved": dst.parent != src.parent}
+
+
+def make_dir(state: "State", rel: str) -> dict:
+    rel = str(rel).strip().strip("/")
+    if not rel:
+        raise ValueError("не задано имя папки")
+    p = state.safe(rel, write=True)
+    if p.exists():
+        raise ValueError(f"уже есть: {state.rel(p)}")
+    p.mkdir(parents=True)
+    return {"path": state.rel(p)}
+
+
+def remove_dir(state: "State", rel: str) -> dict:
+    """Удаляет только пустую папку ."""
+    p = state.safe(str(rel).strip().strip("/"), write=True)
+    if p == state.dir or not p.is_dir():
+        raise ValueError("нет такой папки")
+    if any(p.iterdir()):
+        raise ValueError("папка не пустая — сначала перенесите или удалите файлы")
+    p.rmdir()
+    return {"removed": state.rel(p)}
+
+
+def list_dirs(state: "State") -> list:
+    """Свои папки (для дерева в редакторе), включая пустые."""
+    ex = EXAMPLES_DIR.resolve()
+    out = []
+    for d in sorted(state.dir.rglob("*")):
+        if not d.is_dir() or ex == d or ex in d.parents:
+            continue
+        parts = d.relative_to(state.dir).parts
+        if any(x.startswith((".", "__")) for x in parts):
+            continue
+        out.append("/".join(parts))
+    return out
 
 
 def _ctx(body: dict):
@@ -265,10 +318,11 @@ def make_handler(state: State):
                     return self._json({"kinds": M.PART_KINDS, "presets": M.MODULE_PRESETS,
                                        "pin_names": M.DEFAULT_PIN_NAMES, "port_dirs": M.PORT_DIRS,
                                        "block_shapes": M.BLOCK_SHAPES,
+                                       "assembly_layers": [{"key": k, "title": t, "kinds": list(ks)} for k, t, ks in M.ASSEMBLY_LAYERS],
                                        "board_format": M.BOARD_FORMAT, "schematic_format": M.SCHEMATIC_FORMAT,
                                        "dir": str(state.dir)})
                 if u.path == "/api/files":
-                    return self._json({"dir": str(state.dir), "files": self._list_files()})
+                    return self._json({"dir": str(state.dir), "files": self._list_files(), "dirs": list_dirs(state)})
                 if u.path == "/api/file":
                     return self._json(self._read_file(q.get("path", "")))
                 return self._err("нет такого адреса", 404)
@@ -341,6 +395,10 @@ def make_handler(state: State):
                     return self._send(200, M.to_spice(s, boards).encode("utf-8"), "text/plain; charset=utf-8")
                 if u.path == "/api/file":
                     return self._json(self._save(body))
+                if u.path == "/api/mkdir":
+                    return self._json(make_dir(state, body.get("path", "")))
+                if u.path == "/api/rmdir":
+                    return self._json(remove_dir(state, body.get("path", "")))
                 if u.path == "/api/rename":
                     return self._json(rename_file(state, body.get("from", ""), body.get("to", "")))
                 if u.path == "/api/examples/copy":

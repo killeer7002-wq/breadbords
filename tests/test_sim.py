@@ -83,7 +83,7 @@ class TestEngine(unittest.TestCase):
             self.skipTest("нет компилятора C")
         s, b = adapt.load(PROJ / "pbit2.schematic.json")
         parts, sim, _ = adapt.parts_of(s, b)
-        res = []
+        res, rms = [], []
         for fast in (True, False):
             saved = E._FAST
             if not fast:
@@ -92,10 +92,139 @@ class TestEngine(unittest.TestCase):
             try:
                 c = Circuit(parts, sim)
                 c.dc()
-                res.append(c.engine.run(3000, rec_all=True))
+                res.append(c.engine.run(3000, rec_all=True, noise=False))
+                # с шумом: белый шум в C — свой генератор, поэтому сравниваем статистику
+                v = c.engine.run(40000, rec_all=True)
+                rms.append(v[5000:].std(axis=0))
             finally:
                 E._FAST, E._FAST_ERR = saved, ""
-        self.assertTrue(np.allclose(res[0], res[1], atol=1e-9))
+        self.assertTrue(np.allclose(res[0], res[1], atol=1e-6))
+        big = rms[1] > 1e-3
+        self.assertTrue(big.any())
+        np.testing.assert_allclose(rms[0][big], rms[1][big], rtol=0.15)
+
+
+@unittest.skipIf(np is None, "нет numpy")
+class TestPrecise(unittest.TestCase):
+    """Точная модель (sim.level = «точная»): шумы, дрейф, ЦАП по разрядам, ОУ, калибровка по стенду."""
+
+    def test_pink_psd(self):
+        from bbkit.sim.engine import Builder, Engine
+        b = Builder()
+        n = b.node("x")
+        b.conductance(n, -1, 1.0)
+        b.drive(-1, n, "pink", density=1e-6, f_c=1e3, f_lo=1, f_hi=1e5)
+        e = Engine(b, 0.5e-6, seed=3)
+        x = e._new_batch(2 ** 17)[:, 0]
+        f = np.fft.rfftfreq(len(x), 0.5e-6)
+        P = np.abs(np.fft.rfft(x)) ** 2 * 2 * 0.5e-6 / len(x)
+        for fq in (300, 3e3, 3e4):
+            m = (f > fq / 1.4) & (f < fq * 1.4)
+            self.assertAlmostEqual(math.log10(P[m].mean()), math.log10(1e-12 * 1e3 / fq), delta=0.25)
+
+    def test_asymmetric_rtn(self):
+        from bbkit.sim.engine import Builder, Engine
+        b = Builder()
+        n = b.node("x")
+        b.conductance(n, -1, 1.0)
+        b.drive(-1, n, "rtn", amp=1.0, t_on=3e-6, t_off=27e-6)
+        e = Engine(b, 0.5e-6, seed=1)
+        x = np.concatenate([e._new_batch(2048)[:, 0] for _ in range(100)])
+        self.assertAlmostEqual(x.mean(), 0.1, delta=0.02)
+
+    def test_drift_keeps_nominal(self):
+        from bbkit.sim.circuit import Circuit
+        parts = [part("X/V1", "source", [("+", "a"), ("-", "0")], "1 В", sim={"drift_mv": 5, "drift_s": 0.01}),
+                 part("X/R1", "resistor", [("1", "a"), ("2", "0")], "1к", sim={"noise": False})]
+        c = Circuit(parts, {"dt_us": 10, "thermal_noise": False})
+        v = c.engine.run(3000, rec=np.array([c.engine.node_index("a")]))[:, 0]
+        self.assertGreater(v.std(), 1e-4)                      # дрейф есть
+        self.assertLess(abs(v.mean() - 1.0), 0.02)
+        c.engine.set_source("X/V1", 2.0)                       # новый номинал, дрейф сохраняется
+        self.assertAlmostEqual(c.engine.get_source("X/V1"), 2.0, delta=0.03)
+
+    def test_levels_resolve(self):
+        from bbkit.sim import models as MD
+        std = MD.resolve("opamp", "LM358", None, None)
+        pr = MD.resolve("opamp", "LM358", None, None, level="точная")
+        own = MD.resolve("opamp", "LM358", None, {"gbw_mhz": 0.7}, level="точная")
+        self.assertEqual(std["ib_na"], 0)
+        self.assertEqual(pr["ib_na"], 20)
+        self.assertEqual(pr["gbw_mhz"], 1.5)
+        self.assertEqual(own["gbw_mhz"], 0.7)                  # параметр детали важнее уровня
+        self.assertEqual(MD.project_params({"level": "точная"})["dt_us"], 0.25)
+        self.assertEqual(MD.project_params({"level": "точная", "dt_us": 0.5})["dt_us"], 0.5)
+        self.assertEqual(MD.project_params({})["dt_us"], 0.5)
+
+    def test_dac_bit_weights(self):
+        from bbkit.sim.circuit import Circuit
+        pins = [("IO25", "a"), ("IO26", "b"), ("GND", "0")]
+        c = Circuit([part("E/ESP", "esp32", pins)], {"level": "точная"})
+        e = c.esp()
+        step = [e.dac_volts("IO25", k + 1) - e.dac_volts("IO25", k) for k in range(60, 200)]
+        self.assertLess(e.dac_volts("IO25", 128) - e.dac_volts("IO25", 127), 0.008)   # ступенька 127→128
+        self.assertAlmostEqual(float(np.mean(step)), 0.01199, delta=0.0006)
+        self.assertAlmostEqual(e.dac_volts("IO25", 0), 0.115, delta=0.01)
+
+    def test_opamp_bias_current(self):
+        from bbkit.sim.circuit import Circuit
+        pins = [(str(k), n) for k, n in zip(range(1, 9), ["out", "out", "inp", "0", "0", "0", "x", "vcc"])]
+        mk = lambda lvl: Circuit([part("X/U1", "dip", pins, model="LM358", sim={"en_nv": 0, "vos_mv": 0}),
+                                  part("X/VCC", "source", [("+", "vcc"), ("-", "0")], "5 В"),
+                                  part("X/VR", "source", [("+", "ref"), ("-", "0")], "1 В"),
+                                  part("X/R", "resistor", [("1", "inp"), ("2", "ref")], "100к", sim={"noise": False})],
+                                 {"thermal_noise": False, "level": lvl})
+        c0, c1 = mk("обычная"), mk("точная")
+        c0.dc(); c1.dc()
+        self.assertAlmostEqual(c0.engine.voltage("out"), 1.0, delta=0.0005)
+        self.assertAlmostEqual(c1.engine.voltage("out") - 1.0, 21e-9 * 1e5, delta=0.0006)   # 20 нА · 100 кОм
+
+    def test_pbit_calibrated(self):
+        """Точная модель на примере pbit2: бит переключается, сигмоида несимметрична, как на стенде."""
+        from bbkit.sim import adapt
+        from bbkit.sim.circuit import Circuit
+        s, b = adapt.load(PROJ / "pbit2.schematic.json")
+        parts, sim, _ = adapt.parts_of(s, b)
+        sim.update({"level": "точная"})
+        c = Circuit(parts, sim)
+        c.dc()
+        self.assertEqual([w for w in c.warnings if "пробое" in w or "питании" in w], [])
+        e = c.esp()
+        out = c.engine.node_index(dict(e.pins)["IO34"])
+        P = []
+        for code in (100, 125, 150):
+            c.engine.set_source(f"{e.key}:IO25", e.dac_volts("IO25", code))
+            c.engine.set_source(f"{e.key}:IO26", e.dac_volts("IO26", code))
+            c.engine.run(4000)
+            v = c.engine.run(20000, rec=np.array([out]))[:, 0]
+            P.append(e.digital(v, rng=c.engine.rng).mean())
+        self.assertGreater(P[0], 0.9)
+        self.assertLess(P[2], 0.1)
+        self.assertTrue(0.05 < P[1] < 0.95)
+
+    def test_bench_timing(self):
+        """Точная модель: шаги опроса и late как у прошивки, дребезг PCNT снимается фильтром."""
+        from bbkit.sim import adapt
+        from bbkit.sim.esp import VirtualESP32
+        from bbkit.sim.session import Run
+        s, b = adapt.load(PROJ / "pbit2.schematic.json")
+        v = VirtualESP32(Run(s, b, sim_over={"level": "точная"}).c, idle=0)
+
+        def kv(line):
+            return {k: int(x) for k, x in (w.split("=") for w in line.split()[1:])}
+        m = kv(v.handle("meas 1000 0")[0])
+        self.assertAlmostEqual(m["cyc"] / 1000, 45, delta=1)
+        m = kv(v.handle("meas 1000 100")[0])
+        self.assertAlmostEqual(m["cyc"] / 1000, 60, delta=1)
+        self.assertEqual(m["late"], 999)
+        c = kv(v.handle("cap 1000 0")[0])
+        self.assertAlmostEqual(c["cyc"] / 1000, 36, delta=1)
+        self.assertAlmostEqual(v._period(1000, cap=True), 1e-6)
+        d = np.tile(np.array([0, 0, 1, 1], np.uint8), 50000)       # 99 999 фронтов
+        v.glitch_ns = 0
+        self.assertAlmostEqual(v._edges(d) / 99999, 1 + v.p["pcnt_bounce_pct"] / 100, delta=0.005)
+        v.glitch_ns = 25
+        self.assertEqual(v._edges(d), 99999)
 
 
 @unittest.skipIf(np is None, "нет numpy")
@@ -170,6 +299,37 @@ class TestTerminal(unittest.TestCase):
             out = subprocess.run([sys.executable, "-c", "import glob; print(glob.glob('/dev/ttyUSB*'))"],
                                  cwd=d, env=env, capture_output=True, text=True, timeout=20).stdout
         self.assertIn("/dev/pts/999", out)
+
+    @unittest.skipIf(sys.platform == "win32", "нет псевдотерминалов")
+    def test_slow_command_no_timeout(self):
+        """Пока виртуальная ESP32 считает команду, чтение с коротким таймаутом ждёт ответа."""
+        import subprocess
+        import tempfile
+        import time as _t
+        try:
+            import serial  # noqa: F401
+        except ImportError:
+            self.skipTest("нет pyserial")
+        from bbkit.sim.term import shell_env
+        from bbkit.sim.vserial import PtyPort
+
+        class Slow:
+            ready_line = "READY test"
+
+            def handle(self, line):
+                _t.sleep(1.5)
+                return [f"OK {line}"]
+        port = PtyPort(Slow())
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                env = shell_env(port.path, d)
+                code = ("import serial, time; s = serial.Serial(%r, timeout=0.2); time.sleep(0.2); "
+                        "s.reset_input_buffer(); s.write(b'x\\n'); print(s.readline())") % port.path
+                out = subprocess.run([sys.executable, "-c", code], cwd=d, env=env, capture_output=True,
+                                     text=True, timeout=30).stdout
+        finally:
+            port.close()
+        self.assertIn("OK x", out)
 
     def test_pins_from_params_and_header(self):
         import tempfile

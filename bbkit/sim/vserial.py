@@ -9,8 +9,17 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 import time
+
+
+def busy_path(port: str) -> str:
+    """Файл-метка «виртуальная ESP32 считает команду» для порта port. Пока он есть, подложенный в
+    программы sitecustomize (term.SHIM) не отдаёт пустой ответ по таймауту чтения: симуляция идёт
+    медленнее настоящей платы, а таймауты в программах рассчитаны на настоящую."""
+    tag = os.path.realpath(port).strip("/").replace("/", "_")
+    return os.path.join(tempfile.gettempdir(), f"bb-sim-busy-{os.getuid()}-{tag}")
 
 
 class PtyPort:
@@ -31,6 +40,7 @@ class PtyPort:
             except OSError:
                 self.link = None
         self.echo_log = echo_log
+        self.busy = busy_path(self.path)
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True, name="pbit-sim-pty")
         self.thread.start()
@@ -68,15 +78,32 @@ class PtyPort:
                 text = line.decode(errors="replace").strip("\r ")
                 if not text:
                     continue
-                resp = self.v.handle(text)
-                if self.echo_log:
-                    self.echo_log(text, resp)
-                if resp:
-                    self._write(("\n".join(resp) + "\n").encode())
+                self._set_busy(True)
+                try:
+                    resp = self.v.handle(text)
+                    if self.echo_log:
+                        self.echo_log(text, resp)
+                    if resp:
+                        self._write(("\n".join(resp) + "\n").encode())
+                finally:
+                    if b"\n" not in buf:
+                        self._set_busy(False)
+            self._set_busy(False)
+
+    def _set_busy(self, on: bool):
+        try:
+            if on:
+                with open(self.busy, "w") as f:
+                    f.write(str(os.getpid()))
+            elif os.path.exists(self.busy):
+                os.remove(self.busy)
+        except OSError:
+            pass
 
     def close(self):
         self._stop.set()
         self.thread.join(timeout=1)
+        self._set_busy(False)
         for fd in (self.master, self.slave):
             try:
                 os.close(fd)

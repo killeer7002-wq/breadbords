@@ -366,7 +366,8 @@ def draw_port(svg, tf, port, extra="", peers=None):
 # ------------------------------------------------------------------ макетка целиком
 
 def draw_board(svg, board, tf, layers=None, interactive=False, inst=None, hole_net=None, peers=None,
-               title=None, labels=None):
+               title=None, labels=None, kinds=None, dim_kinds=()):
+    """kinds — рисовать только эти виды деталей (метки — всегда); dim_kinds — бледно (уже собранные слои)."""
     iid = inst or board.get("id", "B")
     w, h = board_size(board)
     x, y, gw, gh = tf.rect(0, 0, w, h)
@@ -415,7 +416,11 @@ def draw_board(svg, board, tf, layers=None, interactive=False, inst=None, hole_n
             continue
         if layers is not None and M.PART_KINDS[kind]["layer"] not in layers:
             continue
+        if kinds is not None and kind != "tag" and kind not in kinds:
+            continue
         pa = f' class="part" data-i="{esc(iid)}" data-p="{esc(p.get("id", ""))}"' if interactive else ""
+        if kind in dim_kinds:
+            pa += ' opacity="0.22"'
         svg.add(f"<g{pa}>")
         if kind == "tag":
             draw_tag(svg, tf, p)
@@ -674,24 +679,50 @@ def _wrap(w, h, body, minx=0.0, miny=0.0, bg="#ffffff"):
             f'<rect x="{minx:.0f}" y="{miny:.0f}" width="{w:.0f}" height="{h:.0f}" fill="{bg}"/>\n{body}\n</svg>\n')
 
 
-def render_board_sheet(board: dict, panels="classic", rotation: int = 0) -> str:
-    """Лист сборки одной макетки (как pbit2_layout.png)."""
-    plist = PANELS_CLASSIC if panels == "classic" else [("", None)]
+def layer_panels(board: dict) -> list:
+    """Панели «по слоям»: на каждой — свой слой ярко, уже собранные бледно, остальных ещё нет."""
+    lays = M.assembly_layers(board)
+    out = []
+    for n, lay in enumerate(lays):
+        done = {k for l in lays[:n] for k in l["kinds"]}
+        out.append((f"{n + 1}. {lay['title']} ({len(lay['parts'])})", {"kinds": done | set(lay["kinds"]), "dim_kinds": done}))
+    out.append((f"{len(lays) + 1}. Всё вместе (проверка)", {}))
+    return out
+
+
+def render_board_sheet(board: dict, panels="classic", rotation: int = 0, per_row: int = 4) -> str:
+    """Лист сборки одной макетки (как pbit2_layout.png).
+    panels: classic — 4 панели; layers — по слою сборки на панель; layer:N — одна панель N-го слоя
+    (с 1; уже собранные бледно); single — макетка целиком."""
+    if panels == "classic":
+        plist = [(t, {"layers": l}) for t, l in PANELS_CLASSIC]
+    elif panels == "layers":
+        plist = layer_panels(board)
+    elif str(panels).startswith("layer:"):
+        allp = layer_panels(board)
+        n = max(1, min(len(allp), int(str(panels)[6:] or 1)))
+        plist = [allp[n - 1]]
+    else:
+        plist = [("", {})]
     w, h = board_size(board)
     gw, gh = Tf(w, h, rotation).size
     gap, pad = 3.2 * P, 2.2 * P
     head = 90 if board.get("description") else 64
-    sheet_w = pad * 2 + len(plist) * gw + (len(plist) - 1) * gap
+    ncol = max(1, min(len(plist), per_row))
+    nrow = (len(plist) + ncol - 1) // ncol
+    sheet_w = pad * 2 + ncol * gw + (ncol - 1) * gap
+    row_h = gh + 26 + 3.2 * P
     svg = Svg()
     svg.text((sheet_w / 2, 26), board.get("title") or board.get("id", ""), fs=21, color="#111", weight="bold")
     if board.get("description"):
         svg.text((sheet_w / 2, 58), board["description"], fs=12.5, color="#222")
-    for i, (ptitle, layers) in enumerate(plist):
-        ox = pad + i * (gw + gap)
+    for i, (ptitle, opts) in enumerate(plist):
+        ox = pad + (i % ncol) * (gw + gap)
+        oy = head + (i // ncol) * row_h
         if ptitle:
-            svg.text((ox + gw / 2, head + 6), ptitle, fs=15, color="#111")
-        draw_board(svg, board, Tf(w, h, rotation, ox, head + 26), layers=layers)
-    bottom = _draw_legend(svg, pad, head + 26 + gh + 34, sheet_w - 2 * pad, _legend_groups(board),
+            svg.text((ox + gw / 2, oy + 6), ptitle, fs=15, color="#111")
+        draw_board(svg, board, Tf(w, h, rotation, ox, oy + 26), **opts)
+    bottom = _draw_legend(svg, pad, head + (nrow - 1) * row_h + 26 + gh + 34, sheet_w - 2 * pad, _legend_groups(board),
                           board.get("notes", []))
     return _wrap(sheet_w, bottom + 30, "\n".join(svg.out))
 
